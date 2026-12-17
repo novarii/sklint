@@ -144,24 +144,31 @@ func Split(content string) []Block {
 	return blocks
 }
 
-// Reconstruct removes the exact 1-indexed line ranges marked for removal while
-// preserving original formatting byte-for-byte on all untouched lines.
-func Reconstruct(content string, removedRanges [][2]int) string {
+type LineEdit struct {
+	StartLine   int    // 1-indexed inclusive
+	EndLine     int    // 1-indexed inclusive
+	Replacement string // empty string deletes the range; non-empty replaces it in-place
+}
+
+// ApplyEdits removes or replaces exact 1-indexed line ranges while preserving
+// original formatting byte-for-byte on all untouched lines.
+func ApplyEdits(content string, edits []LineEdit) string {
 	content = strings.ReplaceAll(content, "\r\n", "\n")
 	lines := strings.Split(content, "\n")
-	removed := make([]bool, len(lines)+2)
-	for _, r := range removedRanges {
-		for ln := r[0]; ln <= r[1] && ln < len(removed); ln++ {
-			if ln >= 1 {
-				removed[ln] = true
-			}
-		}
+	editAt := make(map[int]LineEdit, len(edits))
+	for _, e := range edits {
+		editAt[e.StartLine] = e
 	}
 	kept := make([]string, 0, len(lines))
-	for idx, line := range lines {
-		if !removed[idx+1] {
-			kept = append(kept, line)
+	for ln := 1; ln <= len(lines); ln++ {
+		if e, ok := editAt[ln]; ok {
+			if e.Replacement != "" {
+				kept = append(kept, strings.Split(e.Replacement, "\n")...)
+			}
+			ln = e.EndLine
+			continue
 		}
+		kept = append(kept, lines[ln-1])
 	}
 	out := multiNLRe.ReplaceAllString(strings.Join(kept, "\n"), "\n\n")
 	out = strings.TrimSpace(out)
@@ -169,6 +176,15 @@ func Reconstruct(content string, removedRanges [][2]int) string {
 		return ""
 	}
 	return out + "\n"
+}
+
+// Reconstruct removes the exact 1-indexed line ranges marked for removal.
+func Reconstruct(content string, removedRanges [][2]int) string {
+	edits := make([]LineEdit, 0, len(removedRanges))
+	for _, r := range removedRanges {
+		edits = append(edits, LineEdit{StartLine: r[0], EndLine: r[1]})
+	}
+	return ApplyEdits(content, edits)
 }
 
 // HeadingLevel returns 1..6 for markdown headings, or 0 otherwise.

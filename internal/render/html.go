@@ -19,7 +19,7 @@ func WriteHTML(reports []Report, outPath string) error {
 		if idx == 0 {
 			active = "active"
 		}
-		changed := c["BLOCK"] + c["STRIP"] + c["WARN"]
+		changed := c["BLOCK"] + c["STRIP"] + c["REWRITE"] + c["WARN"]
 
 		fmt.Fprintf(&tabs, `<button class="tab %s" data-tab="%d"><span class="tab-name">%s</span><span class="tab-pills">`,
 			active, idx, html.EscapeString(rep.Label))
@@ -28,6 +28,9 @@ func WriteHTML(reports []Report, outPath string) error {
 		}
 		if c["STRIP"] > 0 {
 			fmt.Fprintf(&tabs, `<span class="pill pill-strip">%d strip</span>`, c["STRIP"])
+		}
+		if c["REWRITE"] > 0 {
+			fmt.Fprintf(&tabs, `<span class="pill pill-rewrite">%d rewrite</span>`, c["REWRITE"])
 		}
 		if c["WARN"] > 0 {
 			fmt.Fprintf(&tabs, `<span class="pill pill-warn">%d warn</span>`, c["WARN"])
@@ -80,7 +83,7 @@ func WriteHTML(reports []Report, outPath string) error {
 					fmt.Fprintf(&fTags, `<span class="fact-tag">%s</span>`, html.EscapeString(f))
 				}
 				openAttr := ""
-				if act == circuit.ActionStrip || act == circuit.ActionBlock {
+				if act == circuit.ActionStrip || act == circuit.ActionBlock || act == circuit.ActionRewrite {
 					openAttr = "open"
 				}
 				jHTML := jRows.String()
@@ -108,6 +111,9 @@ func WriteHTML(reports []Report, outPath string) error {
 			case circuit.ActionStrip, circuit.ActionBlock:
 				leftCell = fmt.Sprintf(`<div class="cell cell-before"><div class="line-no">L%d–%d</div><pre class="code del">%s</pre></div>`, b.StartLine, b.EndLine, escText)
 				rightCell = fmt.Sprintf(`<div class="cell cell-after cell-removed"><div class="removed-note">Removed by <code>%s</code></div></div>`, html.EscapeString(it.Decision.Rule))
+			case circuit.ActionRewrite:
+				leftCell = fmt.Sprintf(`<div class="cell cell-before"><div class="line-no">L%d–%d (raw upstream)</div><pre class="code del">%s</pre></div>`, b.StartLine, b.EndLine, escText)
+				rightCell = fmt.Sprintf(`<div class="cell cell-after"><div class="line-no">Rewritten safely via <code>%s</code></div><pre class="code ins">%s</pre></div>`, html.EscapeString(it.Decision.Rule), html.EscapeString(it.Decision.Replacement))
 			case circuit.ActionWarn:
 				leftCell = fmt.Sprintf(`<div class="cell cell-before"><div class="line-no">L%d–%d</div><pre class="code">%s</pre></div>`, b.StartLine, b.EndLine, escText)
 				rightCell = fmt.Sprintf(`<div class="cell cell-after"><div class="line-no">Kept (flagged for review)</div><pre class="code">%s</pre></div>`, escText)
@@ -121,8 +127,8 @@ func WriteHTML(reports []Report, outPath string) error {
 		}
 
 		fmt.Fprintf(&panels,
-			`<section class="panel %s" data-panel="%d"><div class="meta-bar"><div class="meta-stats"><span><strong>%d → %d</strong> lines</span><span><strong>%d</strong> stripped</span><span><strong>%d</strong> flagged</span><span><strong>%d</strong> untouched</span><span><strong>%dms</strong> (%s/%s · %d cached)</span></div><div class="meta-actions"><label class="toggle"><input type="checkbox" class="only-changed" checked> Show stripped &amp; flagged only</label></div></div><div class="col-headers"><div>Before (Upstream SKILL.md)</div><div>After (Sanitized SKILL.md)</div></div><div class="diff-list">%s</div></section>`,
-			active, idx, rep.BeforeLines, rep.AfterLines, c["STRIP"], c["WARN"], c["KEEP"],
+			`<section class="panel %s" data-panel="%d"><div class="meta-bar"><div class="meta-stats"><span><strong>%d → %d</strong> lines</span><span><strong>%d</strong> stripped</span><span><strong>%d</strong> rewritten</span><span><strong>%d</strong> flagged</span><span><strong>%d</strong> untouched</span><span><strong>%dms</strong> (%s/%s · %d cached)</span></div><div class="meta-actions"><label class="toggle"><input type="checkbox" class="only-changed" checked> Show changed &amp; flagged only</label></div></div><div class="col-headers"><div>Before (Upstream SKILL.md)</div><div>After (Sanitized SKILL.md)</div></div><div class="diff-list">%s</div></section>`,
+			active, idx, rep.BeforeLines, rep.AfterLines, c["STRIP"], c["REWRITE"], c["WARN"], c["KEEP"],
 			rep.ElapsedMs, html.EscapeString(rep.Provider), html.EscapeString(rep.Model), rep.CacheHits,
 			rows.String(),
 		)
@@ -144,6 +150,7 @@ const htmlShell = `<!doctype html>
     --bg: #fafafa; --surface: #ffffff; --surface-2: #f4f4f5; --border: #e4e4e7;
     --text: #18181b; --muted: #71717a;
     --strip-bg: #fef2f2; --strip-border: #fecaca; --strip-fg: #b91c1c;
+    --rew-bg: #eff6ff; --rew-border: #bfdbfe; --rew-fg: #1d4ed8;
     --warn-bg: #fffbeb; --warn-border: #fde68a; --warn-fg: #b45309;
     --ok-bg: #f0fdf4; --ok-fg: #15803d; --ess-fg: #0369a1;
     --mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
@@ -162,6 +169,7 @@ const htmlShell = `<!doctype html>
   .tab-pills { display: inline-flex; gap: 5px; }
   .pill { font-size: 11px; font-weight: 500; padding: 1px 7px; border-radius: 999px; font-variant-numeric: tabular-nums; }
   .pill-strip { background: var(--strip-bg); color: var(--strip-fg); border: 1px solid var(--strip-border); }
+  .pill-rewrite { background: var(--rew-bg); color: var(--rew-fg); border: 1px solid var(--rew-border); }
   .pill-warn { background: var(--warn-bg); color: var(--warn-fg); border: 1px solid var(--warn-border); }
   .pill-ok { background: var(--ok-bg); color: var(--ok-fg); }
   main { max-width: 1440px; margin: 0 auto; padding: 20px 28px 64px; }
@@ -181,10 +189,13 @@ const htmlShell = `<!doctype html>
   .cell { background: var(--surface); padding: 10px 14px; min-width: 0; }
   .row-strip .cell-before, .row-block .cell-before { background: var(--strip-bg); }
   .row-strip .cell-after, .row-block .cell-after { background: #fcfcfd; display: flex; align-items: center; }
+  .row-rewrite .cell-before { background: var(--strip-bg); }
+  .row-rewrite .cell-after { background: var(--rew-bg); }
   .row-warn .cell-before, .row-warn .cell-after { background: var(--warn-bg); }
   .line-no { font-family: var(--mono); font-size: 11px; color: var(--muted); margin-bottom: 4px; font-variant-numeric: tabular-nums; }
   pre.code { margin: 0; font-family: var(--mono); font-size: 12.5px; line-height: 1.55; white-space: pre-wrap; word-break: break-word; color: var(--text); }
   pre.code.del { color: #7f1d1d; text-decoration: line-through; text-decoration-color: rgba(185, 28, 28, 0.35); }
+  pre.code.ins { color: #1e3a8a; }
   .removed-note { font-size: 12px; color: var(--muted); font-style: italic; }
   .removed-note code { font-family: var(--mono); font-style: normal; color: var(--strip-fg); background: var(--strip-bg); padding: 1px 5px; border-radius: 4px; }
   details.trace { background: var(--surface-2); border-top: 1px solid var(--border); padding: 7px 14px; }
@@ -192,6 +203,7 @@ const htmlShell = `<!doctype html>
   details.trace summary::-webkit-details-marker { display: none; }
   .badge { font-family: var(--mono); font-size: 10.5px; font-weight: 700; padding: 1px 6px; border-radius: 4px; letter-spacing: 0.03em; }
   .badge-strip, .badge-block { background: var(--strip-fg); color: #fff; }
+  .badge-rewrite { background: var(--rew-fg); color: #fff; }
   .badge-warn { background: var(--warn-fg); color: #fff; }
   .rule-name { font-family: var(--mono); font-weight: 600; color: var(--text); }
   .loc { color: var(--muted); margin-left: auto; font-family: var(--mono); font-size: 11px; }

@@ -326,20 +326,23 @@ func analyzeContent(ctx context.Context, label, source, content string, j judge.
 
 	circuit.PruneEmptyHeadings(results)
 
-	counts := map[string]int{"BLOCK": 0, "STRIP": 0, "WARN": 0, "KEEP": 0}
-	var removedRanges [][2]int
+	counts := map[string]int{"BLOCK": 0, "STRIP": 0, "REWRITE": 0, "WARN": 0, "KEEP": 0}
+	var edits []markdown.LineEdit
 	modelUsed := j.Model()
 	for _, it := range results {
 		counts[string(it.Decision.Action)]++
 		if it.Model != "" && it.Model != "skipped" {
 			modelUsed = it.Model
 		}
-		if it.Decision.Action == circuit.ActionStrip || it.Decision.Action == circuit.ActionBlock {
-			removedRanges = append(removedRanges, [2]int{it.Block.StartLine, it.Block.EndLine})
+		switch it.Decision.Action {
+		case circuit.ActionStrip, circuit.ActionBlock:
+			edits = append(edits, markdown.LineEdit{StartLine: it.Block.StartLine, EndLine: it.Block.EndLine})
+		case circuit.ActionRewrite:
+			edits = append(edits, markdown.LineEdit{StartLine: it.Block.StartLine, EndLine: it.Block.EndLine, Replacement: it.Decision.Replacement})
 		}
 	}
 
-	afterMD := markdown.Reconstruct(content, removedRanges)
+	afterMD := markdown.ApplyEdits(content, edits)
 	return render.Report{
 		Label:       label,
 		Source:      source,

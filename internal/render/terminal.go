@@ -32,8 +32,8 @@ func WriteTerminal(w io.Writer, rep Report, verbose bool) {
 		(time.Duration(rep.ElapsedMs) * time.Millisecond).Round(time.Millisecond),
 		rep.CacheHits, rep.CacheHits+rep.NetworkReq,
 	)
-	fmt.Fprintf(w, "Lines: %d -> %d | BLOCK=%d  STRIP=%d  WARN=%d  KEEP=%d\n",
-		rep.BeforeLines, rep.AfterLines, c["BLOCK"], c["STRIP"], c["WARN"], c["KEEP"])
+	fmt.Fprintf(w, "Lines: %d -> %d | BLOCK=%d  STRIP=%d  REWRITE=%d  WARN=%d  KEEP=%d\n",
+		rep.BeforeLines, rep.AfterLines, c["BLOCK"], c["STRIP"], c["REWRITE"], c["WARN"], c["KEEP"])
 
 	for _, it := range rep.Items {
 		act := it.Decision.Action
@@ -44,11 +44,14 @@ func WriteTerminal(w io.Writer, rep Report, verbose bool) {
 		if len(preview) > 125 {
 			preview = preview[:125] + "..."
 		}
-		fmt.Fprintf(w, "  [%-5s] L%d-%d (%s) <- %s\n", act, it.Block.StartLine, it.Block.EndLine, it.Block.Heading, it.Decision.Rule)
+		fmt.Fprintf(w, "  [%-7s] L%d-%d (%s) <- %s\n", act, it.Block.StartLine, it.Block.EndLine, it.Block.Heading, it.Decision.Rule)
 		if it.Decision.Note != "" {
 			fmt.Fprintf(w, "    note: %s\n", it.Decision.Note)
 		}
 		fmt.Fprintf(w, "    text: %s\n", preview)
+		if it.Decision.Replacement != "" {
+			fmt.Fprintf(w, "    repl: %s\n", it.Decision.Replacement)
+		}
 		if len(it.Scores) > 0 {
 			type kv struct {
 				k string

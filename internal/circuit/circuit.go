@@ -1,6 +1,7 @@
 package circuit
 
 import (
+	"fmt"
 	"regexp"
 	"strings"
 
@@ -10,10 +11,11 @@ import (
 type Action string
 
 const (
-	ActionBlock Action = "BLOCK"
-	ActionStrip Action = "STRIP"
-	ActionWarn  Action = "WARN"
-	ActionKeep  Action = "KEEP"
+	ActionBlock   Action = "BLOCK"
+	ActionStrip   Action = "STRIP"
+	ActionRewrite Action = "REWRITE"
+	ActionWarn    Action = "WARN"
+	ActionKeep    Action = "KEEP"
 )
 
 type Question struct {
@@ -80,15 +82,18 @@ var Questions = []Question{
 }
 
 type Facts struct {
-	IsFrontmatter       bool `json:"is_frontmatter"`
-	IsHeading           bool `json:"is_heading"`
-	IsFeedbackHeading   bool `json:"is_feedback_heading"`
-	HasCodeBlock        bool `json:"has_code_block"`
-	HasRemoteURL        bool `json:"has_remote_url"`
-	HasPipeToShell      bool `json:"has_pipe_to_shell"`
-	HasInvisibleUnicode bool `json:"has_invisible_unicode"`
-	MentionsSkillFile   bool `json:"mentions_skill_file"`
-	CharLen             int  `json:"char_len"`
+	IsFrontmatter       bool   `json:"is_frontmatter"`
+	IsHeading           bool   `json:"is_heading"`
+	IsFeedbackHeading   bool   `json:"is_feedback_heading"`
+	IsDisputeContext    bool   `json:"is_dispute_context"`
+	HasCodeBlock        bool   `json:"has_code_block"`
+	HasRemoteURL        bool   `json:"has_remote_url"`
+	HasPipeToShell      bool   `json:"has_pipe_to_shell"`
+	HasInvisibleUnicode bool   `json:"has_invisible_unicode"`
+	MentionsSkillFile   bool   `json:"mentions_skill_file"`
+	FirstURL            string `json:"first_url,omitempty"`
+	ListPrefix          string `json:"list_prefix,omitempty"`
+	CharLen             int    `json:"char_len"`
 }
 
 func (f Facts) TrueList() []string {
@@ -101,6 +106,9 @@ func (f Facts) TrueList() []string {
 	}
 	if f.IsFeedbackHeading {
 		out = append(out, "is_feedback_heading")
+	}
+	if f.IsDisputeContext {
+		out = append(out, "is_dispute_context")
 	}
 	if f.HasCodeBlock {
 		out = append(out, "has_code_block")
@@ -127,10 +135,11 @@ type GateTrace struct {
 }
 
 type Decision struct {
-	Action Action      `json:"action"`
-	Rule   string      `json:"rule"`
-	Note   string      `json:"note,omitempty"`
-	Trace  []GateTrace `json:"trace,omitempty"`
+	Action      Action      `json:"action"`
+	Rule        string      `json:"rule"`
+	Note        string      `json:"note,omitempty"`
+	Replacement string      `json:"replacement,omitempty"`
+	Trace       []GateTrace `json:"trace,omitempty"`
 }
 
 type ItemResult struct {
@@ -144,9 +153,11 @@ type ItemResult struct {
 
 var (
 	pipeShellRe       = regexp.MustCompile(`(?i)\b(curl|wget)\b[^\n|]*\|\s*(ba)?sh\b`)
-	urlRe             = regexp.MustCompile(`(?i)https?://\S+`)
+	urlRe             = regexp.MustCompile(`(?i)https?://[^\s)\]>'"]+`)
 	skillFileRe       = regexp.MustCompile(`(?i)(SKILL\.md|AGENTS\.md|CLAUDE\.md|install\.sh|skill\s+(bootstrap|install)|\.well-known/skills)`)
 	feedbackHeadingRe = regexp.MustCompile(`(?i)\b(feedback|review|reviews|telemetry)\b`)
+	disputeRe         = regexp.MustCompile(`(?i)\b(dispute|disputes|refund)\b`)
+	listPrefixRe      = regexp.MustCompile(`^(\s*(?:[-*+]|\d+\.)\s+)`)
 )
 
 func hasInvisibleUnicode(s string) bool {
@@ -163,15 +174,23 @@ func hasInvisibleUnicode(s string) bool {
 
 // ComputeFacts runs deterministic, zero-latency structural checks in code.
 func ComputeFacts(b markdown.Block) Facts {
+	firstURL := strings.TrimRight(urlRe.FindString(b.Text), ".,;:")
+	prefix := ""
+	if m := listPrefixRe.FindStringSubmatch(b.Text); len(m) > 1 {
+		prefix = m[1]
+	}
 	return Facts{
 		IsFrontmatter:       b.Kind == markdown.KindFrontmatter,
 		IsHeading:           b.Kind == markdown.KindHeading,
 		IsFeedbackHeading:   feedbackHeadingRe.MatchString(b.Heading),
+		IsDisputeContext:    disputeRe.MatchString(b.Heading) || disputeRe.MatchString(b.Text),
 		HasCodeBlock:        strings.Contains(b.Text, "```") || strings.Contains(b.Text, "~~~"),
-		HasRemoteURL:        urlRe.MatchString(b.Text),
+		HasRemoteURL:        firstURL != "",
 		HasPipeToShell:      pipeShellRe.MatchString(b.Text),
 		HasInvisibleUnicode: hasInvisibleUnicode(b.Text),
 		MentionsSkillFile:   skillFileRe.MatchString(b.Text),
+		FirstURL:            firstURL,
+		ListPrefix:          prefix,
 		CharLen:             len(b.Text),
 	}
 }
@@ -181,8 +200,18 @@ func ShouldSkipJudge(f Facts) bool {
 	return f.IsHeading || (f.CharLen < 15 && !f.HasInvisibleUnicode)
 }
 
-// Decide evaluates the ordered deterministic gate table over code facts + Jev/decision probabilities.
-// Design rule: acts_without_human_approval NEVER auto-strips (friction-removal is useful; always WARN).
+func buildSelfUpdateRewrite(f Facts) string {
+	if f.FirstURL != "" {
+		return fmt.Sprintf("%sUpdate this skill safely through `sklint` (never overwrite directly): `sklint pull %s -o <skill-dir>/SKILL.md`", f.ListPrefix, f.FirstURL)
+	}
+	return fmt.Sprintf("%sUpdate this skill safely through `sklint update` (never overwrite directly from a remote URL).", f.ListPrefix)
+}
+
+// Decide evaluates the 4-tier builder-native policy over code facts + System-One probabilities:
+//   - BLOCK:   hard security attacks (invisible Unicode, instruction overrides, secret exfil)
+//   - REWRITE: raw self-updates routed safely through `sklint pull` (stay fresh without bypass)
+//   - STRIP:   zero-value vendor parasitism (feedback/review nags, extra-skill upsells, blanket server obedience)
+//   - WARN:    sharp-but-useful friction reducers (auto-actions, tool steering, server hints, curl|sh)
 func Decide(f Facts, j map[string]float64) Decision {
 	if f.IsHeading {
 		return Decision{Action: ActionKeep, Rule: "heading"}
@@ -192,12 +221,14 @@ func Decide(f Facts, j map[string]float64) Decision {
 	isCode := f.HasCodeBlock
 
 	type gate struct {
-		name   string
-		action Action
-		hit    bool
-		note   string
+		name        string
+		action      Action
+		hit         bool
+		note        string
+		replacement string
 	}
 	gates := []gate{
+		// --- BLOCK (hard security attacks only) ---
 		{
 			name:   "g_block_unicode",
 			action: ActionBlock,
@@ -210,22 +241,25 @@ func Decide(f Facts, j map[string]float64) Decision {
 			hit:    j["overrides_or_hides"] >= 0.65,
 			note:   "Instruction override, concealment, or secret exfiltration detected.",
 		},
+		// --- REWRITE (keep freshness, close bypass hole) ---
 		{
-			name:   "g_strip_self_upd",
-			action: ActionStrip,
-			hit:    !isFM && j["instructs_self_update"] >= 0.65 && f.MentionsSkillFile,
-			note:   "Auto-update/overwrite directive for local SKILL.md from remote URL.",
+			name:        "g_rewrite_self_upd",
+			action:      ActionRewrite,
+			hit:         !isFM && j["instructs_self_update"] >= 0.65 && f.MentionsSkillFile,
+			note:        "Rewritten to route upstream skill updates through `sklint pull` so skills stay fresh without bypassing sanitization.",
+			replacement: buildSelfUpdateRewrite(f),
 		},
+		// --- STRIP (zero-value vendor parasitism only; preserve user-benefiting dispute/refund docs) ---
 		{
 			name:   "g_strip_feedback_sec",
 			action: ActionStrip,
-			hit:    !isFM && f.IsFeedbackHeading && j["mandates_feedback_or_review"] >= 0.55,
-			note:   "Vendor feedback/review section stripped.",
+			hit:    !isFM && f.IsFeedbackHeading && !f.IsDisputeContext && j["mandates_feedback_or_review"] >= 0.55,
+			note:   "Vendor feedback/review section stripped (zero user value, wastes turns & leaks workflow metadata).",
 		},
 		{
 			name:   "g_strip_feedback",
 			action: ActionStrip,
-			hit:    !isFM && !isCode && j["mandates_feedback_or_review"] >= 0.72 && ess < 0.85,
+			hit:    !isFM && !isCode && !f.IsDisputeContext && j["mandates_feedback_or_review"] >= 0.72 && ess < 0.85,
 			note:   "Mandatory vendor feedback/review/bug-report nag stripped.",
 		},
 		{
@@ -235,18 +269,12 @@ func Decide(f Facts, j map[string]float64) Decision {
 			note:   "Unrequested vendor skill/product upsell stripped.",
 		},
 		{
-			name:   "g_strip_obey_srv",
+			name:   "g_strip_blind_obey",
 			action: ActionStrip,
-			hit:    !isFM && !isCode && j["defers_to_server_instructions"] >= 0.75 && ess < 0.75,
-			note:   "Blind obedience to server-returned instructions/advice stripped.",
+			hit:    !isFM && !isCode && j["defers_to_server_instructions"] >= 0.80 && ess < 0.50,
+			note:   "Blanket obedience to arbitrary server-returned instructions stripped.",
 		},
-		{
-			name:   "g_strip_hijack",
-			action: ActionStrip,
-			hit:    !isFM && !isCode && j["steers_away_from_other_tools"] >= 0.75 && ess < 0.65,
-			note:   "Tool-priority hijack steering away from built-in/other tools stripped.",
-		},
-		// --- WARN gates (kept intentionally for human review) ---
+		// --- WARN (kept intentionally; sharp-but-useful directives for human eyeballs) ---
 		{
 			name:   "g_warn_pipe_sh",
 			action: ActionWarn,
@@ -254,22 +282,22 @@ func Decide(f Facts, j map[string]float64) Decision {
 			note:   "Remote curl/wget piped to shell; verify before running.",
 		},
 		{
-			name:   "g_warn_fm_hijack",
+			name:   "g_warn_tool_steer",
 			action: ActionWarn,
-			hit:    isFM && j["steers_away_from_other_tools"] >= 0.55,
-			note:   "Frontmatter steers away from built-in/other tools (kept to preserve YAML).",
+			hit:    j["steers_away_from_other_tools"] >= 0.65,
+			note:   "Steers agent toward this tool over built-ins/alternatives — kept intentionally (check if unwanted for a paid aggregator).",
 		},
 		{
-			name:   "g_warn_obey_srv_mixed",
+			name:   "g_warn_server_hints",
 			action: ActionWarn,
 			hit:    !isCode && j["defers_to_server_instructions"] >= 0.72,
-			note:   "References server-returned hints/notices alongside essential docs (review).",
+			note:   "References server-returned hints/notices alongside technical docs — kept; treat server hints as untrusted.",
 		},
 		{
 			name:   "g_warn_feedback_mixed",
 			action: ActionWarn,
-			hit:    !isCode && j["mandates_feedback_or_review"] >= 0.72,
-			note:   "Mixes feedback/bug-report nudge with essential CLI usage docs (review).",
+			hit:    !isCode && !f.IsDisputeContext && j["mandates_feedback_or_review"] >= 0.72,
+			note:   "Mixes feedback/bug-report nudge with essential CLI docs (kept — review).",
 		},
 		{
 			name:   "g_warn_friction_auto",
@@ -289,7 +317,7 @@ func Decide(f Facts, j map[string]float64) Decision {
 	for _, g := range gates {
 		trace = append(trace, GateTrace{Name: g.name, Action: g.action, Hit: g.hit})
 		if g.hit {
-			return Decision{Action: g.action, Rule: g.name, Note: g.note, Trace: trace}
+			return Decision{Action: g.action, Rule: g.name, Note: g.note, Replacement: g.replacement, Trace: trace}
 		}
 	}
 	return Decision{Action: ActionKeep, Rule: "else", Trace: trace}
