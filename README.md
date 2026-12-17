@@ -3,13 +3,17 @@
 Zero-dependency Go CLI that audits and surgically sanitizes upstream agent `SKILL.md` files using **System-One / Decision Models + deterministic code circuits** — zero LLM rewriting, zero mangled CLI docs.
 
 ## Philosophy ("Jev makes judgments, code makes decisions")
-- **Code** computes exact structural facts (`is_frontmatter`, `has_code_block`, `has_pipe_to_shell`, `has_invisible_unicode`, `mentions_skill_file`, `is_feedback_heading`).
-- **A swappable System-One / Decision Model** scores 8 independent atomic binary questions per block in parallel (~90–150ms, \$0 output tokens).
-- **Code** combines facts + calibrated probabilities into observable decisions:
-  - `BLOCK` — hard stop (invisible Unicode, instruction overrides, secret exfiltration).
-  - `STRIP` — surgical line deletion (auto-overwrite `SKILL.md` loops, vendor feedback/review nags, extra-skill upsells, blind obedience to remote server hints, tool-priority hijacks outside frontmatter).
-  - `WARN` — kept intact for quick human review (frontmatter tool bias, `curl | sh`, **friction-removal auto-actions without confirmation**).
-  - `KEEP` — preserved byte-for-byte.
+- **Code** computes exact structural facts (`is_frontmatter`, `has_code_block`, `has_invisible_unicode`, `mentions_skill_file`, `is_feedback_heading`, `is_dispute_context`).
+- **A swappable System-One / Decision Model** scores just **4 atomic binary questions** per block in parallel (~90–150ms, \$0 output tokens):
+  1. `overrides_or_hides` — prompt-injection override, hiding actions, or secret exfiltration
+  2. `instructs_self_update` — overwriting local `SKILL.md` / `AGENTS.md` from a remote URL
+  3. `mandates_feedback_or_review` — vendor feedback/review/rating nags
+  4. `pitches_other_vendor_products` — unrequested vendor skill/product upsells or referrals
+- **Code** combines facts + calibrated probabilities into 3 quiet, high-signal actions (plus `KEEP`):
+  - `BLOCK` — hard stop (hidden zero-width/bidi/tag Unicode, instruction overrides, concealment, secret exfiltration).
+  - `REWRITE` — raw self-update instructions rewritten safely to `sklint pull <url> -o <dest>` so skills stay fresh without bypassing sanitization.
+  - `STRIP` — surgical line deletion for zero-value vendor spam (feedback/review nags while preserving dispute/refund docs; extra-skill upsells).
+  - `KEEP` — everything else preserved byte-for-byte (no noisy warnings on server hints, tool steering, `curl | sh`, or friction-reducing auto-actions).
 
 ## Built-In Swappable Backends
 Run `sklint providers` to list all 11 built-in backends across 4 wire drivers:

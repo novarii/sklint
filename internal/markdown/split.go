@@ -153,6 +153,9 @@ type LineEdit struct {
 // ApplyEdits removes or replaces exact 1-indexed line ranges while preserving
 // original formatting byte-for-byte on all untouched lines.
 func ApplyEdits(content string, edits []LineEdit) string {
+	if len(edits) == 0 {
+		return content
+	}
 	content = strings.ReplaceAll(content, "\r\n", "\n")
 	lines := strings.Split(content, "\n")
 	editAt := make(map[int]LineEdit, len(edits))

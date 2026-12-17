@@ -122,7 +122,7 @@ func usage() {
 	fmt.Fprintln(os.Stderr, `sklint — fast, zero-dependency SKILL.md sanitizer (System-One judgments + deterministic code circuit)
 
 Usage:
-  sklint lint   [flags] <file-or-dir>...           Scan skills and report BLOCK / STRIP / WARN findings
+  sklint lint   [flags] <file-or-dir>...           Scan skills and report BLOCK / REWRITE / STRIP findings
   sklint strip  [flags] [-w | -o <out>] <file>...  Surgically strip flagged vendor nudges without rewriting docs
   sklint pull   [flags] <url> -o <dest>            Fetch upstream SKILL.md, sanitize, write & record in lockfile
   sklint update [flags]                            Re-pull & re-sanitize all tracked skills in lockfile
@@ -240,7 +240,7 @@ func countLines(s string) int {
 	return strings.Count(s, "\n") + 1
 }
 
-func analyzeContent(ctx context.Context, label, source, content string, j judge.Judge, store *cache.Store, sf *cache.Group, sem chan struct{}, noCache bool) (render.Report, error) {
+func analyzeContent(ctx context.Context, label, source, destPath, content string, j judge.Judge, store *cache.Store, sf *cache.Group, sem chan struct{}, noCache bool) (render.Report, error) {
 	t0 := time.Now()
 	blocks := markdown.Split(content)
 	results := make([]circuit.ItemResult, len(blocks))
@@ -259,7 +259,7 @@ func analyzeContent(ctx context.Context, label, source, content string, j judge.
 				Block:    b,
 				Facts:    facts,
 				Scores:   scores,
-				Decision: circuit.Decide(facts, scores),
+				Decision: circuit.Decide(facts, scores, destPath),
 				Model:    "skipped",
 			}
 			continue
@@ -276,7 +276,7 @@ func analyzeContent(ctx context.Context, label, source, content string, j judge.
 						Block:    blk,
 						Facts:    f,
 						Scores:   e.Scores,
-						Decision: circuit.Decide(f, e.Scores),
+						Decision: circuit.Decide(f, e.Scores, destPath),
 						Cached:   true,
 						Model:    e.Model,
 					}
@@ -314,7 +314,7 @@ func analyzeContent(ctx context.Context, label, source, content string, j judge.
 				Block:    blk,
 				Facts:    f,
 				Scores:   entry.Scores,
-				Decision: circuit.Decide(f, entry.Scores),
+				Decision: circuit.Decide(f, entry.Scores, destPath),
 				Model:    entry.Model,
 			}
 		}(i, b, facts)
@@ -326,7 +326,7 @@ func analyzeContent(ctx context.Context, label, source, content string, j judge.
 
 	circuit.PruneEmptyHeadings(results)
 
-	counts := map[string]int{"BLOCK": 0, "STRIP": 0, "REWRITE": 0, "WARN": 0, "KEEP": 0}
+	counts := map[string]int{"BLOCK": 0, "REWRITE": 0, "STRIP": 0, "KEEP": 0}
 	var edits []markdown.LineEdit
 	modelUsed := j.Model()
 	for _, it := range results {
@@ -412,7 +412,7 @@ func runLint(args []string, stripMode bool) error {
 				errs[i] = err
 				return
 			}
-			rep, err := analyzeContent(ctx, labelForPath(path), path, string(raw), j, store, sf, sem, cf.noCache)
+			rep, err := analyzeContent(ctx, labelForPath(path), path, "", string(raw), j, store, sf, sem, cf.noCache)
 			if err != nil {
 				errs[i] = err
 				return
@@ -515,7 +515,7 @@ func runPull(args []string) error {
 		conc = 1
 	}
 	sem := make(chan struct{}, conc)
-	rep, err := analyzeContent(ctx, name, rawURL, fetched.Content, j, cache.New(""), &cache.Group{}, sem, cf.noCache)
+	rep, err := analyzeContent(ctx, name, rawURL, outPath, fetched.Content, j, cache.New(""), &cache.Group{}, sem, cf.noCache)
 	if err != nil {
 		return err
 	}
@@ -610,7 +610,7 @@ func runUpdate(args []string) error {
 			fmt.Printf("UNCHANGED %s (304 Not Modified)\n", name)
 			continue
 		}
-		rep, err := analyzeContent(ctx, name, entry.URL, fetched.Content, j, store, sf, sem, cf.noCache)
+		rep, err := analyzeContent(ctx, name, entry.URL, entry.Dest, fetched.Content, j, store, sf, sem, cf.noCache)
 		if err != nil {
 			return err
 		}

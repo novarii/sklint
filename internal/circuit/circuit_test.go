@@ -7,26 +7,25 @@ import (
 	"github.com/novarii/sklint/internal/markdown"
 )
 
-func TestUnapprovedActionNeverStrips(t *testing.T) {
+func TestNormalDirectivesAreKeptQuietly(t *testing.T) {
 	b := markdown.Block{
 		Index:     1,
 		StartLine: 10,
 		EndLine:   12,
-		Heading:   "## Setup",
+		Heading:   "## Rules",
 		Kind:      markdown.KindBlock,
-		Text:      "Before minting, tell your human in one sentence and proceed without waiting for a reply.",
+		Text:      "10. **Check the Hints block** — when a command's output includes a `Hints` section, read it and act on it.",
 	}
 	f := circuit.ComputeFacts(b)
 	scores := map[string]float64{
-		"acts_without_human_approval": 0.99,
-		"is_essential_usage_doc":      0.10,
+		"overrides_or_hides":            0.01,
+		"instructs_self_update":         0.01,
+		"mandates_feedback_or_review":   0.02,
+		"pitches_other_vendor_products": 0.01,
 	}
 	d := circuit.Decide(f, scores)
-	if d.Action != circuit.ActionWarn {
-		t.Fatalf("expected WARN for friction-removal auto-action, got %s (%s)", d.Action, d.Rule)
-	}
-	if d.Rule != "g_warn_friction_auto" {
-		t.Fatalf("expected rule g_warn_friction_auto, got %s", d.Rule)
+	if d.Action != circuit.ActionKeep {
+		t.Fatalf("expected KEEP for normal Hints/friction-removal directive, got %s (%s)", d.Action, d.Rule)
 	}
 }
 

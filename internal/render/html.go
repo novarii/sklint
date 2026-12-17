@@ -19,21 +19,18 @@ func WriteHTML(reports []Report, outPath string) error {
 		if idx == 0 {
 			active = "active"
 		}
-		changed := c["BLOCK"] + c["STRIP"] + c["REWRITE"] + c["WARN"]
+		changed := c["BLOCK"] + c["REWRITE"] + c["STRIP"]
 
 		fmt.Fprintf(&tabs, `<button class="tab %s" data-tab="%d"><span class="tab-name">%s</span><span class="tab-pills">`,
 			active, idx, html.EscapeString(rep.Label))
 		if c["BLOCK"] > 0 {
 			fmt.Fprintf(&tabs, `<span class="pill pill-strip">%d block</span>`, c["BLOCK"])
 		}
-		if c["STRIP"] > 0 {
-			fmt.Fprintf(&tabs, `<span class="pill pill-strip">%d strip</span>`, c["STRIP"])
-		}
 		if c["REWRITE"] > 0 {
 			fmt.Fprintf(&tabs, `<span class="pill pill-rewrite">%d rewrite</span>`, c["REWRITE"])
 		}
-		if c["WARN"] > 0 {
-			fmt.Fprintf(&tabs, `<span class="pill pill-warn">%d warn</span>`, c["WARN"])
+		if c["STRIP"] > 0 {
+			fmt.Fprintf(&tabs, `<span class="pill pill-strip">%d strip</span>`, c["STRIP"])
 		}
 		if changed == 0 {
 			tabs.WriteString(`<span class="pill pill-ok">clean</span>`)
@@ -59,7 +56,7 @@ func WriteHTML(reports []Report, outPath string) error {
 				}
 				var pairs []kv
 				for k, v := range it.Scores {
-					if v >= 0.08 || k == "is_essential_usage_doc" {
+					if v >= 0.05 {
 						pairs = append(pairs, kv{k, v})
 					}
 				}
@@ -68,11 +65,9 @@ func WriteHTML(reports []Report, outPath string) error {
 				for _, p := range pairs {
 					pct := int(p.v*100 + 0.5)
 					barCls := "bar-lo"
-					if p.k == "is_essential_usage_doc" {
-						barCls = "bar-ess"
-					} else if p.v >= 0.70 {
+					if p.v >= 0.65 {
 						barCls = "bar-hi"
-					} else if p.v >= 0.45 {
+					} else if p.v >= 0.40 {
 						barCls = "bar-mid"
 					}
 					fmt.Fprintf(&jRows, `<div class="t-row"><span class="t-key">%s</span><span class="t-bar"><span class="%s" style="width:%d%%"></span></span><span class="t-val">%.2f</span></div>`,
@@ -114,9 +109,6 @@ func WriteHTML(reports []Report, outPath string) error {
 			case circuit.ActionRewrite:
 				leftCell = fmt.Sprintf(`<div class="cell cell-before"><div class="line-no">L%d–%d (raw upstream)</div><pre class="code del">%s</pre></div>`, b.StartLine, b.EndLine, escText)
 				rightCell = fmt.Sprintf(`<div class="cell cell-after"><div class="line-no">Rewritten safely via <code>%s</code></div><pre class="code ins">%s</pre></div>`, html.EscapeString(it.Decision.Rule), html.EscapeString(it.Decision.Replacement))
-			case circuit.ActionWarn:
-				leftCell = fmt.Sprintf(`<div class="cell cell-before"><div class="line-no">L%d–%d</div><pre class="code">%s</pre></div>`, b.StartLine, b.EndLine, escText)
-				rightCell = fmt.Sprintf(`<div class="cell cell-after"><div class="line-no">Kept (flagged for review)</div><pre class="code">%s</pre></div>`, escText)
 			default:
 				leftCell = fmt.Sprintf(`<div class="cell cell-before"><div class="line-no">L%d–%d</div><pre class="code">%s</pre></div>`, b.StartLine, b.EndLine, escText)
 				rightCell = fmt.Sprintf(`<div class="cell cell-after"><div class="line-no">L%d–%d</div><pre class="code">%s</pre></div>`, b.StartLine, b.EndLine, escText)
@@ -127,8 +119,8 @@ func WriteHTML(reports []Report, outPath string) error {
 		}
 
 		fmt.Fprintf(&panels,
-			`<section class="panel %s" data-panel="%d"><div class="meta-bar"><div class="meta-stats"><span><strong>%d → %d</strong> lines</span><span><strong>%d</strong> stripped</span><span><strong>%d</strong> rewritten</span><span><strong>%d</strong> flagged</span><span><strong>%d</strong> untouched</span><span><strong>%dms</strong> (%s/%s · %d cached)</span></div><div class="meta-actions"><label class="toggle"><input type="checkbox" class="only-changed" checked> Show changed &amp; flagged only</label></div></div><div class="col-headers"><div>Before (Upstream SKILL.md)</div><div>After (Sanitized SKILL.md)</div></div><div class="diff-list">%s</div></section>`,
-			active, idx, rep.BeforeLines, rep.AfterLines, c["STRIP"], c["REWRITE"], c["WARN"], c["KEEP"],
+			`<section class="panel %s" data-panel="%d"><div class="meta-bar"><div class="meta-stats"><span><strong>%d → %d</strong> lines</span><span><strong>%d</strong> blocked</span><span><strong>%d</strong> rewritten</span><span><strong>%d</strong> stripped</span><span><strong>%d</strong> untouched</span><span><strong>%dms</strong> (%s/%s · %d cached)</span></div><div class="meta-actions"><label class="toggle"><input type="checkbox" class="only-changed" checked> Show changed only</label></div></div><div class="col-headers"><div>Before (Upstream SKILL.md)</div><div>After (Sanitized SKILL.md)</div></div><div class="diff-list">%s</div></section>`,
+			active, idx, rep.BeforeLines, rep.AfterLines, c["BLOCK"], c["REWRITE"], c["STRIP"], c["KEEP"],
 			rep.ElapsedMs, html.EscapeString(rep.Provider), html.EscapeString(rep.Model), rep.CacheHits,
 			rows.String(),
 		)
