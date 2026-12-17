@@ -1,0 +1,356 @@
+package judge
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"os"
+	"os/exec"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/novarii/sklint/internal/circuit"
+	"github.com/novarii/sklint/internal/markdown"
+)
+
+type Result struct {
+	Scores map[string]float64
+	Model  string
+}
+
+// Judge is the single swappable interface for every System-One / decision / fast-LLM backend.
+type Judge interface {
+	Provider() string
+	Model() string
+	Evaluate(ctx context.Context, b markdown.Block, qs []circuit.Question) (Result, error)
+}
+
+type ProviderSpec struct {
+	Name        string
+	Driver      string // "systemone" | "gemini" | "openai" | "openai-compat"
+	BaseURL     string
+	DefaultMod  string
+	EnvKey      string
+	Description string
+}
+
+// BuiltinProviders covers every major Dec 2026 System-One / Decision API + fast JSON fallbacks.
+var BuiltinProviders = []ProviderSpec{
+	{
+		Name:        "typesafe",
+		Driver:      "systemone",
+		BaseURL:     "https://api.typesafe.ai/v1/systemone",
+		DefaultMod:  "jev-1.16.0",
+		EnvKey:      "TYPESAFE_API_KEY",
+		Description: "TypeSafe Jev (24-mo LTS, ~95ms, $0.042/1M in, $0 out)",
+	},
+	{
+		Name:        "gemini",
+		Driver:      "gemini",
+		BaseURL:     "https://generativelanguage.googleapis.com/v1beta/decisions",
+		DefaultMod:  "gemini-decision-2",
+		EnvKey:      "GEMINI_API_KEY",
+		Description: "Google Gemini Decision 2 (78.6 AA, ~123ms, free 200 RPM tier)",
+	},
+	{
+		Name:        "openrouter",
+		Driver:      "systemone",
+		BaseURL:     "https://openrouter.ai/api/v1/systemone",
+		DefaultMod:  "typesafe/jev-1.16.0",
+		EnvKey:      "OPENROUTER_API_KEY",
+		Description: "OpenRouter System-One gateway (routes Jev, Gemini, Liquid, Nemotron)",
+	},
+	{
+		Name:        "openai",
+		Driver:      "openai",
+		BaseURL:     "https://api.openai.com/v1/decisions",
+		DefaultMod:  "gpt-6-luna",
+		EnvKey:      "OPENAI_API_KEY",
+		Description: "OpenAI Decisions API (predicate array, 1M ctx, prompt cache)",
+	},
+	{
+		Name:        "liquid",
+		Driver:      "systemone",
+		BaseURL:     "https://api.liquid.ai/decisions/v1/systemone",
+		DefaultMod:  "d1.3",
+		EnvKey:      "LIQUID_API_KEY",
+		Description: "Liquid AI d1.3 / d1.3-ultra (~150ms, $0.02/1M in)",
+	},
+	{
+		Name:        "nace",
+		Driver:      "systemone",
+		BaseURL:     "https://console.nace.ai/v1/systemone",
+		DefaultMod:  "drex-max-v2",
+		EnvKey:      "NACE_API_KEY",
+		Description: "Nace AI Drex Max v2 (~171ms, 262k ctx)",
+	},
+	{
+		Name:        "fastino",
+		Driver:      "systemone",
+		BaseURL:     "https://api.fastino.ai/v1/systemone",
+		DefaultMod:  "glide-v1.3",
+		EnvKey:      "FASTINO_API_KEY",
+		Description: "Fastino GLiDE v1.3 (#1 AA Decision Index v2.1)",
+	},
+	{
+		Name:        "nemotron",
+		Driver:      "systemone",
+		BaseURL:     "http://127.0.0.1:8000/v1/systemone",
+		DefaultMod:  "nvidia/Nemotron-3.5-Decision-8B",
+		EnvKey:      "NEMOTRON_API_KEY",
+		Description: "Self-hosted NVIDIA Nemotron-3.5-Decision-8B (vLLM/SGLang)",
+	},
+	{
+		Name:        "groq",
+		Driver:      "openai-compat",
+		BaseURL:     "https://api.groq.com/openai/v1/chat/completions",
+		DefaultMod:  "openai/gpt-oss-20b",
+		EnvKey:      "GROQ_API_KEY",
+		Description: "Groq strict-JSON fallback (~150-300ms, free tier)",
+	},
+	{
+		Name:        "cerebras",
+		Driver:      "openai-compat",
+		BaseURL:     "https://api.cerebras.ai/v1/chat/completions",
+		DefaultMod:  "gpt-oss-120b",
+		EnvKey:      "CEREBRAS_API_KEY",
+		Description: "Cerebras strict-JSON fallback (~3000 tok/s)",
+	},
+	{
+		Name:        "openai-compat",
+		Driver:      "openai-compat",
+		BaseURL:     "http://127.0.0.1:11434/v1/chat/completions",
+		DefaultMod:  "qwen3:8b",
+		EnvKey:      "OPENAI_API_KEY",
+		Description: "Generic OpenAI-compatible /v1/chat/completions (Ollama, vLLM, etc.)",
+	},
+}
+
+func LookupProvider(name string) (ProviderSpec, bool) {
+	name = strings.ToLower(strings.TrimSpace(name))
+	for _, p := range BuiltinProviders {
+		if p.Name == name {
+			return p, true
+		}
+	}
+	return ProviderSpec{}, false
+}
+
+type Config struct {
+	Provider   string
+	Model      string
+	BaseURL    string
+	APIKey     string
+	Timeout    time.Duration
+	MaxRetries int
+}
+
+// NewHTTPClient returns a shared, low-footprint HTTP/2 pooled client tuned for high fan-out.
+func NewHTTPClient(timeout time.Duration) *http.Client {
+	if timeout <= 0 {
+		timeout = 30 * time.Second
+	}
+	tr := &http.Transport{
+		Proxy: http.ProxyFromEnvironment,
+		DialContext: (&net.Dialer{
+			Timeout:   8 * time.Second,
+			KeepAlive: 60 * time.Second,
+		}).DialContext,
+		ForceAttemptHTTP2:     true,
+		MaxIdleConns:          128,
+		MaxIdleConnsPerHost:   64,
+		MaxConnsPerHost:       64,
+		IdleConnTimeout:       90 * time.Second,
+		TLSHandshakeTimeout:   8 * time.Second,
+		ExpectContinueTimeout: 1 * time.Second,
+	}
+	return &http.Client{
+		Transport: tr,
+		Timeout:   timeout,
+	}
+}
+
+func New(cfg Config) (Judge, error) {
+	if cfg.Provider == "" {
+		cfg.Provider = autoDetectProvider()
+	}
+	spec, ok := LookupProvider(cfg.Provider)
+	if !ok {
+		return nil, fmt.Errorf("unknown provider %q (run `sklint providers` to list supported backends)", cfg.Provider)
+	}
+	model := cfg.Model
+	if model == "" {
+		model = spec.DefaultMod
+	}
+	baseURL := cfg.BaseURL
+	if baseURL == "" {
+		baseURL = spec.BaseURL
+	}
+	apiKey := cfg.APIKey
+	if apiKey == "" && spec.EnvKey != "" {
+		apiKey = resolveKey(spec.EnvKey)
+	}
+	// Local endpoints (nemotron / openai-compat localhost) may run without auth.
+	isLocal := strings.Contains(baseURL, "127.0.0.1") || strings.Contains(baseURL, "localhost")
+	if apiKey == "" && !isLocal {
+		return nil, fmt.Errorf("missing API key for provider %q: set %s (or pass --api-key)", spec.Name, spec.EnvKey)
+	}
+	if cfg.MaxRetries <= 0 {
+		cfg.MaxRetries = 5
+	}
+	client := NewHTTPClient(cfg.Timeout)
+
+	switch spec.Driver {
+	case "systemone":
+		return &SystemOneJudge{provider: spec.Name, endpoint: baseURL, model: model, apiKey: apiKey, client: client, maxRetries: cfg.MaxRetries}, nil
+	case "gemini":
+		return &GeminiJudge{provider: spec.Name, endpoint: baseURL, model: model, apiKey: apiKey, client: client, maxRetries: cfg.MaxRetries}, nil
+	case "openai":
+		return &OpenAIDecisionsJudge{provider: spec.Name, endpoint: baseURL, model: model, apiKey: apiKey, client: client, maxRetries: cfg.MaxRetries}, nil
+	case "openai-compat":
+		return &OpenAICompatJudge{provider: spec.Name, endpoint: baseURL, model: model, apiKey: apiKey, client: client, maxRetries: cfg.MaxRetries}, nil
+	default:
+		return nil, fmt.Errorf("unsupported driver %q", spec.Driver)
+	}
+}
+
+func autoDetectProvider() string {
+	// Prefer native System-One / Decision APIs first.
+	for _, name := range []string{"typesafe", "gemini", "openrouter", "openai", "liquid", "nace", "groq", "cerebras"} {
+		spec, _ := LookupProvider(name)
+		if os.Getenv(spec.EnvKey) != "" {
+			return name
+		}
+	}
+	return "typesafe"
+}
+
+func resolveKey(envName string) string {
+	if v := strings.TrimSpace(os.Getenv(envName)); v != "" {
+		return v
+	}
+	// Optional Doppler fallback if doppler CLI is installed and configured.
+	if _, err := exec.LookPath("doppler"); err == nil {
+		cmd := exec.Command("doppler", "secrets", "get", envName, "--plain", "-p", "personal-tooling", "-c", "dev_personal", "--no-check-version")
+		if out, err := cmd.Output(); err == nil {
+			if s := strings.TrimSpace(string(out)); s != "" {
+				return s
+			}
+		}
+	}
+	return ""
+}
+
+// doJSONWithRetry executes a JSON POST with jittered exponential backoff and Retry-After handling.
+func doJSONWithRetry(ctx context.Context, client *http.Client, url string, headers map[string]string, body []byte, maxRetries int) ([]byte, error) {
+	var lastErr error
+	for attempt := 0; attempt <= maxRetries; attempt++ {
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("User-Agent", "sklint/0.1")
+		for k, v := range headers {
+			if v != "" {
+				req.Header.Set(k, v)
+			}
+		}
+
+		resp, err := client.Do(req)
+		if err != nil {
+			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+				return nil, err
+			}
+			lastErr = err
+			if attempt == maxRetries {
+				break
+			}
+			if waitErr := sleepCtx(ctx, backoffDuration(attempt, "")); waitErr != nil {
+				return nil, waitErr
+			}
+			continue
+		}
+
+		respBody, readErr := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+		resp.Body.Close()
+		if readErr != nil {
+			lastErr = readErr
+			if attempt == maxRetries {
+				break
+			}
+			if waitErr := sleepCtx(ctx, backoffDuration(attempt, "")); waitErr != nil {
+				return nil, waitErr
+			}
+			continue
+		}
+
+		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+			return respBody, nil
+		}
+
+		retryable := resp.StatusCode == 408 || resp.StatusCode == 429 || resp.StatusCode == 529 || (resp.StatusCode >= 500 && resp.StatusCode <= 599)
+		snippet := string(respBody)
+		if len(snippet) > 300 {
+			snippet = snippet[:300]
+		}
+		lastErr = fmt.Errorf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(snippet))
+		if !retryable || attempt == maxRetries {
+			return nil, lastErr
+		}
+		if waitErr := sleepCtx(ctx, backoffDuration(attempt, resp.Header.Get("Retry-After"))); waitErr != nil {
+			return nil, waitErr
+		}
+	}
+	return nil, fmt.Errorf("upstream failed after %d retries: %w", maxRetries, lastErr)
+}
+
+func backoffDuration(attempt int, retryAfter string) time.Duration {
+	if retryAfter != "" {
+		if secs, err := strconv.ParseFloat(strings.TrimSpace(retryAfter), 64); err == nil && secs > 0 {
+			d := time.Duration(secs * float64(time.Second))
+			if d > 30*time.Second {
+				d = 30 * time.Second
+			}
+			return d
+		}
+		if t, err := http.ParseTime(retryAfter); err == nil {
+			if d := time.Until(t); d > 0 {
+				if d > 30*time.Second {
+					d = 30 * time.Second
+				}
+				return d
+			}
+		}
+	}
+	// Full-jitter exponential backoff: base 250ms, cap 10s
+	base := 250 * time.Millisecond << attempt
+	if base > 10*time.Second {
+		base = 10 * time.Second
+	}
+	return time.Duration(randRatio()*0.5*float64(base)) + base/2
+}
+
+func randRatio() float64 {
+	var b [8]byte
+	_, _ = rand.Read(b[:])
+	return float64(binary.LittleEndian.Uint64(b[:])>>11) / (1 << 53)
+}
+
+func sleepCtx(ctx context.Context, d time.Duration) error {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-t.C:
+		return nil
+	}
+}
