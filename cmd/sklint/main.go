@@ -26,6 +26,7 @@ type commonFlags struct {
 	model       string
 	baseURL     string
 	apiKey      string
+	mode        string
 	concurrency int
 	timeoutSec  int
 	maxRetries  int
@@ -42,6 +43,7 @@ func bindCommon(fs *flag.FlagSet, f *commonFlags) {
 	fs.StringVar(&f.model, "model", "", "Override model ID (default per provider)")
 	fs.StringVar(&f.baseURL, "base-url", "", "Override provider endpoint URL")
 	fs.StringVar(&f.apiKey, "api-key", "", "Override API key (defaults to provider env var)")
+	fs.StringVar(&f.mode, "mode", "strip", "Policy mode: strip (auto-rewrite self-updates & strip spam) or consent (block pure attacks only; surface rest for user consent)")
 	fs.IntVar(&f.concurrency, "concurrency", 24, "Max concurrent block evaluations")
 	fs.IntVar(&f.timeoutSec, "timeout", 30, "Per-request timeout in seconds")
 	fs.IntVar(&f.maxRetries, "retries", 5, "Max upstream retries with jittered exponential backoff")
@@ -51,6 +53,36 @@ func bindCommon(fs *flag.FlagSet, f *commonFlags) {
 	fs.BoolVar(&f.verbose, "verbose", false, "Print KEEP blocks in terminal output")
 	fs.BoolVar(&f.ci, "ci", false, "Exit non-zero if any BLOCK finding (or STRIP when used with lint)")
 	fs.StringVar(&f.lockfile, "lockfile", defaultLockfile(), "Lockfile path for pull/update tracking")
+}
+
+// reorderFlags moves flags appearing after positional arguments ahead of them so
+// `sklint pull <url> -o <dest>` works just like `sklint pull -o <dest> <url>`.
+func reorderFlags(fs *flag.FlagSet, args []string) []string {
+	var flags, pos []string
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--" {
+			pos = append(pos, args[i:]...)
+			break
+		}
+		if strings.HasPrefix(a, "-") && len(a) > 1 {
+			flags = append(flags, a)
+			if !strings.Contains(a, "=") {
+				name := strings.TrimLeft(a, "-")
+				if fl := fs.Lookup(name); fl != nil {
+					if bf, ok := fl.Value.(interface{ IsBoolFlag() bool }); !ok || !bf.IsBoolFlag() {
+						if i+1 < len(args) {
+							i++
+							flags = append(flags, args[i])
+						}
+					}
+				}
+			}
+			continue
+		}
+		pos = append(pos, a)
+	}
+	return append(flags, pos...)
 }
 
 func defaultLockfile() string {
@@ -240,7 +272,7 @@ func countLines(s string) int {
 	return strings.Count(s, "\n") + 1
 }
 
-func analyzeContent(ctx context.Context, label, source, destPath, content string, j judge.Judge, store *cache.Store, sf *cache.Group, sem chan struct{}, noCache bool) (render.Report, error) {
+func analyzeContent(ctx context.Context, label, source string, opts circuit.Options, content string, j judge.Judge, store *cache.Store, sf *cache.Group, sem chan struct{}, noCache bool) (render.Report, error) {
 	t0 := time.Now()
 	blocks := markdown.Split(content)
 	results := make([]circuit.ItemResult, len(blocks))
@@ -259,7 +291,7 @@ func analyzeContent(ctx context.Context, label, source, destPath, content string
 				Block:    b,
 				Facts:    facts,
 				Scores:   scores,
-				Decision: circuit.Decide(facts, scores, destPath),
+				Decision: circuit.Decide(facts, scores, opts),
 				Model:    "skipped",
 			}
 			continue
@@ -276,7 +308,7 @@ func analyzeContent(ctx context.Context, label, source, destPath, content string
 						Block:    blk,
 						Facts:    f,
 						Scores:   e.Scores,
-						Decision: circuit.Decide(f, e.Scores, destPath),
+						Decision: circuit.Decide(f, e.Scores, opts),
 						Cached:   true,
 						Model:    e.Model,
 					}
@@ -314,7 +346,7 @@ func analyzeContent(ctx context.Context, label, source, destPath, content string
 				Block:    blk,
 				Facts:    f,
 				Scores:   entry.Scores,
-				Decision: circuit.Decide(f, entry.Scores, destPath),
+				Decision: circuit.Decide(f, entry.Scores, opts),
 				Model:    entry.Model,
 			}
 		}(i, b, facts)
@@ -367,7 +399,11 @@ func runLint(args []string, stripMode bool) error {
 	var outFile string
 	fs.BoolVar(&writeInPlace, "w", false, "Write sanitized output in-place (strip mode)")
 	fs.StringVar(&outFile, "o", "", "Write sanitized output to file (strip mode, single input)")
-	if err := fs.Parse(args); err != nil {
+	if err := fs.Parse(reorderFlags(fs, args)); err != nil {
+		return err
+	}
+	mode, err := circuit.ParseMode(cf.mode)
+	if err != nil {
 		return err
 	}
 	if fs.NArg() == 0 {
@@ -412,7 +448,7 @@ func runLint(args []string, stripMode bool) error {
 				errs[i] = err
 				return
 			}
-			rep, err := analyzeContent(ctx, labelForPath(path), path, "", string(raw), j, store, sf, sem, cf.noCache)
+			rep, err := analyzeContent(ctx, labelForPath(path), path, circuit.Options{Mode: mode}, string(raw), j, store, sf, sem, cf.noCache)
 			if err != nil {
 				errs[i] = err
 				return
@@ -486,7 +522,11 @@ func runPull(args []string) error {
 	fs.StringVar(&outPath, "o", "", "Destination SKILL.md path (required)")
 	fs.StringVar(&name, "name", "", "Skill name in lockfile (defaults to parent dir name)")
 	fs.BoolVar(&dryRun, "dry-run", false, "Sanitize and report without writing files")
-	if err := fs.Parse(args); err != nil {
+	if err := fs.Parse(reorderFlags(fs, args)); err != nil {
+		return err
+	}
+	mode, err := circuit.ParseMode(cf.mode)
+	if err != nil {
 		return err
 	}
 	if fs.NArg() < 1 || outPath == "" {
@@ -515,7 +555,7 @@ func runPull(args []string) error {
 		conc = 1
 	}
 	sem := make(chan struct{}, conc)
-	rep, err := analyzeContent(ctx, name, rawURL, outPath, fetched.Content, j, cache.New(""), &cache.Group{}, sem, cf.noCache)
+	rep, err := analyzeContent(ctx, name, rawURL, circuit.Options{Mode: mode, DestPath: outPath}, fetched.Content, j, cache.New(""), &cache.Group{}, sem, cf.noCache)
 	if err != nil {
 		return err
 	}
@@ -566,7 +606,11 @@ func runUpdate(args []string) error {
 	bindCommon(fs, &cf)
 	var dryRun bool
 	fs.BoolVar(&dryRun, "dry-run", false, "Check and report without writing files")
-	if err := fs.Parse(args); err != nil {
+	if err := fs.Parse(reorderFlags(fs, args)); err != nil {
+		return err
+	}
+	mode, err := circuit.ParseMode(cf.mode)
+	if err != nil {
 		return err
 	}
 	lf, err := upstream.LoadLockfile(cf.lockfile)
@@ -610,7 +654,7 @@ func runUpdate(args []string) error {
 			fmt.Printf("UNCHANGED %s (304 Not Modified)\n", name)
 			continue
 		}
-		rep, err := analyzeContent(ctx, name, entry.URL, entry.Dest, fetched.Content, j, store, sf, sem, cf.noCache)
+		rep, err := analyzeContent(ctx, name, entry.URL, circuit.Options{Mode: mode, DestPath: entry.Dest}, fetched.Content, j, store, sf, sem, cf.noCache)
 		if err != nil {
 			return err
 		}

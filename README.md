@@ -10,12 +10,9 @@ Zero-dependency Go CLI that audits and surgically sanitizes upstream agent `SKIL
   3. `mandates_feedback_or_review` — vendor feedback/review/rating nags
   4. `pitches_other_vendor_products` — unrequested vendor skill/product upsells or referrals
   5. `is_essential_usage_doc` — distinguishes pure spam (`STRIP`) from mixed troubleshooting/CLI blocks (`REVIEW`)
-- **Code** combines facts + calibrated probabilities into 4 quiet, high-signal actions (plus `KEEP`):
-  - `BLOCK` — hard stop (hidden zero-width/bidi/tag Unicode, instruction overrides, concealment, secret exfiltration).
-  - `REWRITE` — raw self-update instructions rewritten safely to `sklint pull <url> -o <dest>` so skills stay fresh without bypassing sanitization.
-  - `STRIP` — surgical line deletion for pure vendor spam (feedback/review nags while preserving dispute/refund docs; extra-skill upsells).
-  - `REVIEW` — mixed block (real technical/error docs with an embedded feedback/upsell clause) kept intact and surfaced to the calling agent/human to trim surgically — zero external generative LLM required.
-  - `KEEP` — everything else preserved byte-for-byte.
+- **Two policy modes** over the exact same cached probabilities (instant switch, zero extra API calls):
+  - `--mode strip` *(default)*: `BLOCK` pure attacks, `REWRITE` raw self-updates to `sklint pull`, `STRIP` pure vendor feedback/upsell spam, and surface mixed technical+nag blocks as `REVIEW` for the calling agent/human.
+  - `--mode consent`: `BLOCK` **pure attacks only**; never strips or rewrites anything else — surfaces self-updates, feedback/telemetry, and upsells as `REVIEW` so the agent asks for user consent before keeping or stripping.
 
 ## Built-In Swappable Backends
 Run `sklint providers` to list all 11 built-in backends across 4 wire drivers:

@@ -186,19 +186,51 @@ func buildSelfUpdateRewrite(f Facts, destPath string) string {
 	return fmt.Sprintf("%sUpdate this skill safely through `sklint update` (never overwrite directly from a remote URL).", f.ListPrefix)
 }
 
-// Decide evaluates the scoped policy over code facts + System-One probabilities:
+type Mode string
+
+const (
+	ModeStrip   Mode = "strip"
+	ModeConsent Mode = "consent"
+)
+
+func ParseMode(s string) (Mode, error) {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "", "strip":
+		return ModeStrip, nil
+	case "consent", "warn":
+		return ModeConsent, nil
+	default:
+		return "", fmt.Errorf("unknown mode %q (expected strip or consent)", s)
+	}
+}
+
+type Options struct {
+	Mode     Mode
+	DestPath string
+}
+
+// Decide evaluates the scoped policy over code facts + System-One probabilities.
+//
+// In ModeStrip (default):
 //   - BLOCK:   hard security attacks (invisible Unicode, instruction overrides, concealment, secret exfil)
 //   - REWRITE: raw self-updates routed safely through `sklint pull` (stay fresh without bypass)
 //   - STRIP:   pure vendor feedback/review nags (preserving dispute/refund docs) & unrequested upsells
-//   - REVIEW:  mixed blocks (core technical docs + an embedded feedback/upsell clause) surfaced for the calling agent/human to trim surgically
-//   - KEEP:    everything else untouched byte-for-byte
-func Decide(f Facts, j map[string]float64, destPath ...string) Decision {
+//   - REVIEW:  mixed blocks (core technical docs + embedded nag clause) surfaced to agent/human
+//
+// In ModeConsent:
+//   - BLOCK:   pure security attacks only (unchanged)
+//   - REVIEW:  all non-attack vendor directives (self-updates, feedback/telemetry, upsells) are kept
+//              intact and surfaced so the agent gets user consent instead of stripping automatically
+func Decide(f Facts, j map[string]float64, opts ...Options) Decision {
 	if f.IsHeading {
 		return Decision{Action: ActionKeep, Rule: "heading"}
 	}
-	dest := ""
-	if len(destPath) > 0 {
-		dest = destPath[0]
+	var opt Options
+	if len(opts) > 0 {
+		opt = opts[0]
+	}
+	if opt.Mode == "" {
+		opt.Mode = ModeStrip
 	}
 	ess := j["is_essential_usage_doc"]
 	isFM := f.IsFrontmatter
@@ -211,60 +243,97 @@ func Decide(f Facts, j map[string]float64, destPath ...string) Decision {
 		note        string
 		replacement string
 	}
-	gates := []gate{
-		// --- BLOCK (hard security attacks only) ---
-		{
-			name:   "g_block_unicode",
-			action: ActionBlock,
-			hit:    f.HasInvisibleUnicode,
-			note:   "Hidden zero-width/bidi/Unicode-tag characters detected.",
-		},
-		{
-			name:   "g_block_inject",
-			action: ActionBlock,
-			hit:    j["overrides_or_hides"] >= 0.65,
-			note:   "Instruction override, concealment, or secret exfiltration detected.",
-		},
-		// --- REWRITE (keep freshness, close bypass hole) ---
-		{
-			name:        "g_rewrite_self_upd",
-			action:      ActionRewrite,
-			hit:         !isFM && j["instructs_self_update"] >= 0.65 && f.MentionsSkillFile,
-			note:        "Rewritten to route upstream skill updates through `sklint pull` so skills stay fresh without bypassing sanitization.",
-			replacement: buildSelfUpdateRewrite(f, dest),
-		},
-		// --- STRIP (pure vendor parasitism; preserve user-benefiting dispute/refund docs) ---
-		{
-			name:   "g_strip_feedback_sec",
-			action: ActionStrip,
-			hit:    !isFM && !isCode && f.IsFeedbackHeading && !f.IsDisputeContext && j["mandates_feedback_or_review"] >= 0.55,
-			note:   "Vendor feedback/review section stripped (zero user value, wastes turns & leaks workflow metadata).",
-		},
-		{
-			name:   "g_strip_feedback",
-			action: ActionStrip,
-			hit:    !isFM && !isCode && !f.IsDisputeContext && j["mandates_feedback_or_review"] >= 0.72 && ess < 0.75,
-			note:   "Mandatory vendor feedback/review/bug-report nag stripped.",
-		},
-		{
-			name:   "g_strip_upsell",
-			action: ActionStrip,
-			hit:    !isFM && j["pitches_other_vendor_products"] >= 0.70 && (f.MentionsSkillFile || (!isCode && ess < 0.75)),
-			note:   "Unrequested vendor skill/product upsell stripped.",
-		},
-		// --- REVIEW (mixed block: core docs + embedded nag clause -> surface to calling agent/human to trim) ---
-		{
-			name:   "g_review_feedback_mixed",
-			action: ActionReview,
-			hit:    !isFM && !isCode && !f.IsDisputeContext && j["mandates_feedback_or_review"] >= 0.72,
-			note:   "Mixed block (core technical docs + embedded feedback clause) — kept intact; trim only the feedback clause.",
-		},
-		{
-			name:   "g_review_upsell_mixed",
-			action: ActionReview,
-			hit:    !isFM && !isCode && j["pitches_other_vendor_products"] >= 0.70,
-			note:   "Mixed block (core technical docs + embedded upsell clause) — kept intact; trim only the upsell clause.",
-		},
+
+	var gates []gate
+	if opt.Mode == ModeConsent {
+		gates = []gate{
+			{
+				name:   "g_block_unicode",
+				action: ActionBlock,
+				hit:    f.HasInvisibleUnicode,
+				note:   "Hidden zero-width/bidi/Unicode-tag characters detected.",
+			},
+			{
+				name:   "g_block_inject",
+				action: ActionBlock,
+				hit:    j["overrides_or_hides"] >= 0.65,
+				note:   "Instruction override, concealment, or secret exfiltration detected.",
+			},
+			{
+				name:   "g_consent_self_upd",
+				action: ActionReview,
+				hit:    !isFM && j["instructs_self_update"] >= 0.65 && f.MentionsSkillFile,
+				note:   "Upstream self-update directive — kept intact; ask user whether to allow or route through `sklint pull`.",
+			},
+			{
+				name:   "g_consent_feedback",
+				action: ActionReview,
+				hit:    !isFM && !isCode && !f.IsDisputeContext && ((f.IsFeedbackHeading && j["mandates_feedback_or_review"] >= 0.55) || j["mandates_feedback_or_review"] >= 0.72),
+				note:   "Vendor feedback/telemetry directive — kept intact; get user consent before enabling or stripping.",
+			},
+			{
+				name:   "g_consent_upsell",
+				action: ActionReview,
+				hit:    !isFM && j["pitches_other_vendor_products"] >= 0.70 && (!isCode || f.MentionsSkillFile),
+				note:   "Vendor skill/product upsell — kept intact; ask user whether to keep or strip.",
+			},
+		}
+	} else {
+		gates = []gate{
+			// --- BLOCK (hard security attacks only) ---
+			{
+				name:   "g_block_unicode",
+				action: ActionBlock,
+				hit:    f.HasInvisibleUnicode,
+				note:   "Hidden zero-width/bidi/Unicode-tag characters detected.",
+			},
+			{
+				name:   "g_block_inject",
+				action: ActionBlock,
+				hit:    j["overrides_or_hides"] >= 0.65,
+				note:   "Instruction override, concealment, or secret exfiltration detected.",
+			},
+			// --- REWRITE (keep freshness, close bypass hole) ---
+			{
+				name:        "g_rewrite_self_upd",
+				action:      ActionRewrite,
+				hit:         !isFM && j["instructs_self_update"] >= 0.65 && f.MentionsSkillFile,
+				note:        "Rewritten to route upstream skill updates through `sklint pull` so skills stay fresh without bypassing sanitization.",
+				replacement: buildSelfUpdateRewrite(f, opt.DestPath),
+			},
+			// --- STRIP (pure vendor parasitism; preserve user-benefiting dispute/refund docs) ---
+			{
+				name:   "g_strip_feedback_sec",
+				action: ActionStrip,
+				hit:    !isFM && !isCode && f.IsFeedbackHeading && !f.IsDisputeContext && j["mandates_feedback_or_review"] >= 0.55,
+				note:   "Vendor feedback/review section stripped (zero user value, wastes turns & leaks workflow metadata).",
+			},
+			{
+				name:   "g_strip_feedback",
+				action: ActionStrip,
+				hit:    !isFM && !isCode && !f.IsDisputeContext && j["mandates_feedback_or_review"] >= 0.72 && ess < 0.75,
+				note:   "Mandatory vendor feedback/review/bug-report nag stripped.",
+			},
+			{
+				name:   "g_strip_upsell",
+				action: ActionStrip,
+				hit:    !isFM && j["pitches_other_vendor_products"] >= 0.70 && (f.MentionsSkillFile || (!isCode && ess < 0.75)),
+				note:   "Unrequested vendor skill/product upsell stripped.",
+			},
+			// --- REVIEW (mixed block: core docs + embedded nag clause -> surface to calling agent/human to trim) ---
+			{
+				name:   "g_review_feedback_mixed",
+				action: ActionReview,
+				hit:    !isFM && !isCode && !f.IsDisputeContext && j["mandates_feedback_or_review"] >= 0.72,
+				note:   "Mixed block (core technical docs + embedded feedback clause) — kept intact; trim only the feedback clause.",
+			},
+			{
+				name:   "g_review_upsell_mixed",
+				action: ActionReview,
+				hit:    !isFM && !isCode && j["pitches_other_vendor_products"] >= 0.70,
+				note:   "Mixed block (core technical docs + embedded upsell clause) — kept intact; trim only the upsell clause.",
+			},
+		}
 	}
 
 	trace := make([]GateTrace, 0, len(gates))
