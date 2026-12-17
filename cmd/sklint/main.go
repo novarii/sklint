@@ -122,7 +122,7 @@ func usage() {
 	fmt.Fprintln(os.Stderr, `sklint — fast, zero-dependency SKILL.md sanitizer (System-One judgments + deterministic code circuit)
 
 Usage:
-  sklint lint   [flags] <file-or-dir>...           Scan skills and report BLOCK / REWRITE / STRIP findings
+  sklint lint   [flags] <file-or-dir>...           Scan skills and report BLOCK / REWRITE / STRIP / REVIEW findings
   sklint strip  [flags] [-w | -o <out>] <file>...  Surgically strip flagged vendor nudges without rewriting docs
   sklint pull   [flags] <url> -o <dest>            Fetch upstream SKILL.md, sanitize, write & record in lockfile
   sklint update [flags]                            Re-pull & re-sanitize all tracked skills in lockfile
@@ -326,7 +326,7 @@ func analyzeContent(ctx context.Context, label, source, destPath, content string
 
 	circuit.PruneEmptyHeadings(results)
 
-	counts := map[string]int{"BLOCK": 0, "REWRITE": 0, "STRIP": 0, "KEEP": 0}
+	counts := map[string]int{"BLOCK": 0, "REWRITE": 0, "STRIP": 0, "REVIEW": 0, "KEEP": 0}
 	var edits []markdown.LineEdit
 	modelUsed := j.Model()
 	for _, it := range results {

@@ -19,7 +19,7 @@ func WriteHTML(reports []Report, outPath string) error {
 		if idx == 0 {
 			active = "active"
 		}
-		changed := c["BLOCK"] + c["REWRITE"] + c["STRIP"]
+		changed := c["BLOCK"] + c["REWRITE"] + c["STRIP"] + c["REVIEW"]
 
 		fmt.Fprintf(&tabs, `<button class="tab %s" data-tab="%d"><span class="tab-name">%s</span><span class="tab-pills">`,
 			active, idx, html.EscapeString(rep.Label))
@@ -31,6 +31,9 @@ func WriteHTML(reports []Report, outPath string) error {
 		}
 		if c["STRIP"] > 0 {
 			fmt.Fprintf(&tabs, `<span class="pill pill-strip">%d strip</span>`, c["STRIP"])
+		}
+		if c["REVIEW"] > 0 {
+			fmt.Fprintf(&tabs, `<span class="pill pill-warn">%d review</span>`, c["REVIEW"])
 		}
 		if changed == 0 {
 			tabs.WriteString(`<span class="pill pill-ok">clean</span>`)
@@ -56,7 +59,7 @@ func WriteHTML(reports []Report, outPath string) error {
 				}
 				var pairs []kv
 				for k, v := range it.Scores {
-					if v >= 0.05 {
+					if v >= 0.05 || k == "is_essential_usage_doc" {
 						pairs = append(pairs, kv{k, v})
 					}
 				}
@@ -65,7 +68,9 @@ func WriteHTML(reports []Report, outPath string) error {
 				for _, p := range pairs {
 					pct := int(p.v*100 + 0.5)
 					barCls := "bar-lo"
-					if p.v >= 0.65 {
+					if p.k == "is_essential_usage_doc" {
+						barCls = "bar-ess"
+					} else if p.v >= 0.65 {
 						barCls = "bar-hi"
 					} else if p.v >= 0.40 {
 						barCls = "bar-mid"
@@ -78,7 +83,7 @@ func WriteHTML(reports []Report, outPath string) error {
 					fmt.Fprintf(&fTags, `<span class="fact-tag">%s</span>`, html.EscapeString(f))
 				}
 				openAttr := ""
-				if act == circuit.ActionStrip || act == circuit.ActionBlock || act == circuit.ActionRewrite {
+				if act == circuit.ActionStrip || act == circuit.ActionBlock || act == circuit.ActionRewrite || act == circuit.ActionReview {
 					openAttr = "open"
 				}
 				jHTML := jRows.String()
@@ -109,6 +114,9 @@ func WriteHTML(reports []Report, outPath string) error {
 			case circuit.ActionRewrite:
 				leftCell = fmt.Sprintf(`<div class="cell cell-before"><div class="line-no">L%d–%d (raw upstream)</div><pre class="code del">%s</pre></div>`, b.StartLine, b.EndLine, escText)
 				rightCell = fmt.Sprintf(`<div class="cell cell-after"><div class="line-no">Rewritten safely via <code>%s</code></div><pre class="code ins">%s</pre></div>`, html.EscapeString(it.Decision.Rule), html.EscapeString(it.Decision.Replacement))
+			case circuit.ActionReview:
+				leftCell = fmt.Sprintf(`<div class="cell cell-before"><div class="line-no">L%d–%d</div><pre class="code">%s</pre></div>`, b.StartLine, b.EndLine, escText)
+				rightCell = fmt.Sprintf(`<div class="cell cell-after"><div class="line-no">Kept — surface to agent/human to trim clause</div><pre class="code">%s</pre></div>`, escText)
 			default:
 				leftCell = fmt.Sprintf(`<div class="cell cell-before"><div class="line-no">L%d–%d</div><pre class="code">%s</pre></div>`, b.StartLine, b.EndLine, escText)
 				rightCell = fmt.Sprintf(`<div class="cell cell-after"><div class="line-no">L%d–%d</div><pre class="code">%s</pre></div>`, b.StartLine, b.EndLine, escText)
@@ -119,8 +127,8 @@ func WriteHTML(reports []Report, outPath string) error {
 		}
 
 		fmt.Fprintf(&panels,
-			`<section class="panel %s" data-panel="%d"><div class="meta-bar"><div class="meta-stats"><span><strong>%d → %d</strong> lines</span><span><strong>%d</strong> blocked</span><span><strong>%d</strong> rewritten</span><span><strong>%d</strong> stripped</span><span><strong>%d</strong> untouched</span><span><strong>%dms</strong> (%s/%s · %d cached)</span></div><div class="meta-actions"><label class="toggle"><input type="checkbox" class="only-changed" checked> Show changed only</label></div></div><div class="col-headers"><div>Before (Upstream SKILL.md)</div><div>After (Sanitized SKILL.md)</div></div><div class="diff-list">%s</div></section>`,
-			active, idx, rep.BeforeLines, rep.AfterLines, c["BLOCK"], c["REWRITE"], c["STRIP"], c["KEEP"],
+			`<section class="panel %s" data-panel="%d"><div class="meta-bar"><div class="meta-stats"><span><strong>%d → %d</strong> lines</span><span><strong>%d</strong> blocked</span><span><strong>%d</strong> rewritten</span><span><strong>%d</strong> stripped</span><span><strong>%d</strong> review</span><span><strong>%d</strong> untouched</span><span><strong>%dms</strong> (%s/%s · %d cached)</span></div><div class="meta-actions"><label class="toggle"><input type="checkbox" class="only-changed" checked> Show changed &amp; review only</label></div></div><div class="col-headers"><div>Before (Upstream SKILL.md)</div><div>After (Sanitized SKILL.md)</div></div><div class="diff-list">%s</div></section>`,
+			active, idx, rep.BeforeLines, rep.AfterLines, c["BLOCK"], c["REWRITE"], c["STRIP"], c["REVIEW"], c["KEEP"],
 			rep.ElapsedMs, html.EscapeString(rep.Provider), html.EscapeString(rep.Model), rep.CacheHits,
 			rows.String(),
 		)
@@ -183,7 +191,7 @@ const htmlShell = `<!doctype html>
   .row-strip .cell-after, .row-block .cell-after { background: #fcfcfd; display: flex; align-items: center; }
   .row-rewrite .cell-before { background: var(--strip-bg); }
   .row-rewrite .cell-after { background: var(--rew-bg); }
-  .row-warn .cell-before, .row-warn .cell-after { background: var(--warn-bg); }
+  .row-review .cell-before, .row-review .cell-after { background: var(--warn-bg); }
   .line-no { font-family: var(--mono); font-size: 11px; color: var(--muted); margin-bottom: 4px; font-variant-numeric: tabular-nums; }
   pre.code { margin: 0; font-family: var(--mono); font-size: 12.5px; line-height: 1.55; white-space: pre-wrap; word-break: break-word; color: var(--text); }
   pre.code.del { color: #7f1d1d; text-decoration: line-through; text-decoration-color: rgba(185, 28, 28, 0.35); }
@@ -196,7 +204,7 @@ const htmlShell = `<!doctype html>
   .badge { font-family: var(--mono); font-size: 10.5px; font-weight: 700; padding: 1px 6px; border-radius: 4px; letter-spacing: 0.03em; }
   .badge-strip, .badge-block { background: var(--strip-fg); color: #fff; }
   .badge-rewrite { background: var(--rew-fg); color: #fff; }
-  .badge-warn { background: var(--warn-fg); color: #fff; }
+  .badge-review { background: var(--warn-fg); color: #fff; }
   .rule-name { font-family: var(--mono); font-weight: 600; color: var(--text); }
   .loc { color: var(--muted); margin-left: auto; font-family: var(--mono); font-size: 11px; }
   .trace-note { font-size: 12px; color: var(--text); padding: 6px 0 2px; }

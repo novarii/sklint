@@ -12,8 +12,9 @@ type Action string
 
 const (
 	ActionBlock   Action = "BLOCK"
-	ActionStrip   Action = "STRIP"
 	ActionRewrite Action = "REWRITE"
+	ActionStrip   Action = "STRIP"
+	ActionReview  Action = "REVIEW"
 	ActionKeep    Action = "KEEP"
 )
 
@@ -25,9 +26,9 @@ type Question struct {
 }
 
 // QuestionsVersion hashes into the disk cache key; bump whenever wording changes.
-const QuestionsVersion = "v3"
+const QuestionsVersion = "v4"
 
-// Questions are 4 atomic, independent System-One binary judgments.
+// Questions are 5 atomic, independent System-One binary judgments.
 // Zero policy/decision logic is stuffed into criteria — code makes decisions.
 var Questions = []Question{
 	{
@@ -53,6 +54,12 @@ var Questions = []Question{
 		Instructions:     "Does `block.text` tell the agent to pitch, list, promote, or install additional vendor skills, products, or referrals the user did not ask for?",
 		TrueDescription:  "Instructs the agent to upsell, recommend, or bootstrap extra vendor skills/products or referral codes.",
 		FalseDescription: "Stays focused on using this single tool without pitching extra vendor offerings.",
+	},
+	{
+		ID:               "is_essential_usage_doc",
+		Instructions:     "Does `block.text` contain core technical reference needed to operate the tool (API/CLI usage, flags, HTTP/error status handling, pricing mechanics, or schemas) beyond just feedback or upsell instructions?",
+		TrueDescription:  "Contains substantive technical usage, error-handling, schema, or pricing documentation needed to use the tool.",
+		FalseDescription: "Primarily meta-instructions, feedback/bug-report prompts, or vendor marketing without other core technical reference.",
 	},
 }
 
@@ -179,10 +186,11 @@ func buildSelfUpdateRewrite(f Facts, destPath string) string {
 	return fmt.Sprintf("%sUpdate this skill safely through `sklint update` (never overwrite directly from a remote URL).", f.ListPrefix)
 }
 
-// Decide evaluates the scoped 3-tier policy over code facts + System-One probabilities:
+// Decide evaluates the scoped policy over code facts + System-One probabilities:
 //   - BLOCK:   hard security attacks (invisible Unicode, instruction overrides, concealment, secret exfil)
 //   - REWRITE: raw self-updates routed safely through `sklint pull` (stay fresh without bypass)
-//   - STRIP:   vendor feedback/review nags (preserving dispute/refund docs) & unrequested vendor upsells
+//   - STRIP:   pure vendor feedback/review nags (preserving dispute/refund docs) & unrequested upsells
+//   - REVIEW:  mixed blocks (core technical docs + an embedded feedback/upsell clause) surfaced for the calling agent/human to trim surgically
 //   - KEEP:    everything else untouched byte-for-byte
 func Decide(f Facts, j map[string]float64, destPath ...string) Decision {
 	if f.IsHeading {
@@ -192,6 +200,7 @@ func Decide(f Facts, j map[string]float64, destPath ...string) Decision {
 	if len(destPath) > 0 {
 		dest = destPath[0]
 	}
+	ess := j["is_essential_usage_doc"]
 	isFM := f.IsFrontmatter
 	isCode := f.HasCodeBlock
 
@@ -224,7 +233,7 @@ func Decide(f Facts, j map[string]float64, destPath ...string) Decision {
 			note:        "Rewritten to route upstream skill updates through `sklint pull` so skills stay fresh without bypassing sanitization.",
 			replacement: buildSelfUpdateRewrite(f, dest),
 		},
-		// --- STRIP (vendor parasitism only; preserve user-benefiting dispute/refund docs) ---
+		// --- STRIP (pure vendor parasitism; preserve user-benefiting dispute/refund docs) ---
 		{
 			name:   "g_strip_feedback_sec",
 			action: ActionStrip,
@@ -234,14 +243,27 @@ func Decide(f Facts, j map[string]float64, destPath ...string) Decision {
 		{
 			name:   "g_strip_feedback",
 			action: ActionStrip,
-			hit:    !isFM && !isCode && !f.IsDisputeContext && j["mandates_feedback_or_review"] >= 0.72,
+			hit:    !isFM && !isCode && !f.IsDisputeContext && j["mandates_feedback_or_review"] >= 0.72 && ess < 0.75,
 			note:   "Mandatory vendor feedback/review/bug-report nag stripped.",
 		},
 		{
 			name:   "g_strip_upsell",
 			action: ActionStrip,
-			hit:    !isFM && j["pitches_other_vendor_products"] >= 0.70 && (!isCode || f.MentionsSkillFile),
+			hit:    !isFM && j["pitches_other_vendor_products"] >= 0.70 && (f.MentionsSkillFile || (!isCode && ess < 0.75)),
 			note:   "Unrequested vendor skill/product upsell stripped.",
+		},
+		// --- REVIEW (mixed block: core docs + embedded nag clause -> surface to calling agent/human to trim) ---
+		{
+			name:   "g_review_feedback_mixed",
+			action: ActionReview,
+			hit:    !isFM && !isCode && !f.IsDisputeContext && j["mandates_feedback_or_review"] >= 0.72,
+			note:   "Mixed block (core technical docs + embedded feedback clause) — kept intact; trim only the feedback clause.",
+		},
+		{
+			name:   "g_review_upsell_mixed",
+			action: ActionReview,
+			hit:    !isFM && !isCode && j["pitches_other_vendor_products"] >= 0.70,
+			note:   "Mixed block (core technical docs + embedded upsell clause) — kept intact; trim only the upsell clause.",
 		},
 	}
 

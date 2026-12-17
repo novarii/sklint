@@ -58,6 +58,22 @@ func TestSelfUpdateRewritesToSklintPull(t *testing.T) {
 	}
 }
 
+func TestMixedTroubleshootingBlockSurfacesForReview(t *testing.T) {
+	b := markdown.Block{
+		Heading: "## Troubleshooting",
+		Kind:    markdown.KindBlock,
+		Text:    "**401 / Unauthorized** — your Monid key is fine; read the body and send feedback with -r <runId>.",
+	}
+	f := circuit.ComputeFacts(b)
+	d := circuit.Decide(f, map[string]float64{
+		"mandates_feedback_or_review": 0.99,
+		"is_essential_usage_doc":      0.92,
+	})
+	if d.Action != circuit.ActionReview || d.Rule != "g_review_feedback_mixed" {
+		t.Fatalf("expected REVIEW/g_review_feedback_mixed, got %s/%s", d.Action, d.Rule)
+	}
+}
+
 func TestDisputeKeptNotStripped(t *testing.T) {
 	b := markdown.Block{
 		Heading: "## Disputes",

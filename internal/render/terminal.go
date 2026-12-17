@@ -32,8 +32,8 @@ func WriteTerminal(w io.Writer, rep Report, verbose bool) {
 		(time.Duration(rep.ElapsedMs) * time.Millisecond).Round(time.Millisecond),
 		rep.CacheHits, rep.CacheHits+rep.NetworkReq,
 	)
-	fmt.Fprintf(w, "Lines: %d -> %d | BLOCK=%d  REWRITE=%d  STRIP=%d  KEEP=%d\n",
-		rep.BeforeLines, rep.AfterLines, c["BLOCK"], c["REWRITE"], c["STRIP"], c["KEEP"])
+	fmt.Fprintf(w, "Lines: %d -> %d | BLOCK=%d  REWRITE=%d  STRIP=%d  REVIEW=%d  KEEP=%d\n",
+		rep.BeforeLines, rep.AfterLines, c["BLOCK"], c["REWRITE"], c["STRIP"], c["REVIEW"], c["KEEP"])
 
 	for _, it := range rep.Items {
 		act := it.Decision.Action
@@ -59,7 +59,7 @@ func WriteTerminal(w io.Writer, rep Report, verbose bool) {
 			}
 			var pairs []kv
 			for k, v := range it.Scores {
-				if v >= 0.20 {
+				if v >= 0.20 || k == "is_essential_usage_doc" {
 					pairs = append(pairs, kv{k, v})
 				}
 			}
