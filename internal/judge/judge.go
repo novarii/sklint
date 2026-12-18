@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/binary"
+	"encoding/json"
 	"fmt"
 	"io"
 	"math"
@@ -231,7 +232,7 @@ func NewHTTPClient(timeout time.Duration) *http.Client {
 
 func New(cfg Config) (Judge, error) {
 	if cfg.Provider == "" {
-		cfg.Provider = autoDetectProvider()
+		cfg.Provider = AutoDetectProvider()
 	}
 	spec, ok := LookupProvider(cfg.Provider)
 	if !ok {
@@ -257,20 +258,69 @@ func New(cfg Config) (Judge, error) {
 	if cfg.MaxRetries < 0 {
 		cfg.MaxRetries = 0
 	}
-	client := NewHTTPClient(cfg.Timeout)
-
+	b := driver{provider: spec.Name, endpoint: baseURL, model: model, apiKey: apiKey, client: NewHTTPClient(cfg.Timeout), maxRetries: cfg.MaxRetries}
 	switch spec.Driver {
 	case "systemone":
-		return &SystemOneJudge{provider: spec.Name, endpoint: baseURL, model: model, apiKey: apiKey, client: client, maxRetries: cfg.MaxRetries}, nil
+		return &SystemOneJudge{b}, nil
 	case "gemini":
-		return &GeminiJudge{provider: spec.Name, endpoint: baseURL, model: model, apiKey: apiKey, client: client, maxRetries: cfg.MaxRetries}, nil
+		return &GeminiJudge{b}, nil
 	case "openai":
-		return &OpenAIDecisionsJudge{provider: spec.Name, endpoint: baseURL, model: model, apiKey: apiKey, client: client, maxRetries: cfg.MaxRetries}, nil
+		return &OpenAIDecisionsJudge{b}, nil
 	case "openai-compat":
-		return &OpenAICompatJudge{provider: spec.Name, endpoint: baseURL, model: model, apiKey: apiKey, client: client, maxRetries: cfg.MaxRetries}, nil
+		return &OpenAICompatJudge{b}, nil
 	default:
 		return nil, fmt.Errorf("unsupported driver %q", spec.Driver)
 	}
+}
+
+// driver holds what every backend shares: endpoint, credentials, HTTP client.
+type driver struct {
+	provider   string
+	endpoint   string
+	model      string
+	apiKey     string
+	client     *http.Client
+	maxRetries int
+}
+
+func (d *driver) Provider() string { return d.provider }
+func (d *driver) Model() string    { return d.model }
+
+// bearer is the Authorization header, omitted for keyless local endpoints.
+func (d *driver) bearer() map[string]string {
+	if d.apiKey == "" {
+		return nil
+	}
+	return map[string]string{"Authorization": "Bearer " + d.apiKey}
+}
+
+// post sends req as JSON with retries and decodes the reply into resp;
+// what names the driver in errors.
+func (d *driver) post(ctx context.Context, what string, headers map[string]string, req, resp any) error {
+	body, err := json.Marshal(req)
+	if err != nil {
+		return err
+	}
+	raw, err := doJSONWithRetry(ctx, d.client, d.endpoint, headers, body, d.maxRetries)
+	if err != nil {
+		return fmt.Errorf("%s evaluate failed: %w", what, err)
+	}
+	if err := json.Unmarshal(raw, resp); err != nil {
+		return fmt.Errorf("%s invalid JSON response: %w", what, err)
+	}
+	return nil
+}
+
+// result validates the answers (fail closed) and names the model that gave them.
+func (d *driver) result(qs []circuit.Question, got map[string]*float64, model string) (Result, error) {
+	scores, err := completeScores(d.provider, qs, got)
+	if err != nil {
+		return Result{}, err
+	}
+	if model == "" {
+		model = d.model
+	}
+	return Result{Scores: scores, Model: model}, nil
 }
 
 // AutoDetectOrder is the provider preference when none is given: native
@@ -290,7 +340,8 @@ func isLoopback(raw string) bool {
 	return ip != nil && ip.IsLoopback()
 }
 
-func autoDetectProvider() string {
+// AutoDetectProvider picks the first provider in AutoDetectOrder whose key is set.
+func AutoDetectProvider() string {
 	for _, name := range AutoDetectOrder {
 		spec, _ := LookupProvider(name)
 		if strings.TrimSpace(os.Getenv(spec.EnvKey)) != "" {
@@ -325,6 +376,11 @@ func resolveKey(envName string) string {
 func doJSONWithRetry(ctx context.Context, client *http.Client, url string, headers map[string]string, body []byte, maxRetries int) ([]byte, error) {
 	var lastErr error
 	for attempt := 0; attempt <= maxRetries; attempt++ {
+		if attempt > 0 {
+			if err := sleepCtx(ctx, backoffDuration(attempt-1, retryAfter(lastErr))); err != nil {
+				return nil, err
+			}
+		}
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
 		if err != nil {
 			return nil, err
@@ -336,53 +392,47 @@ func doJSONWithRetry(ctx context.Context, client *http.Client, url string, heade
 				req.Header.Set(k, v)
 			}
 		}
-
 		resp, err := client.Do(req)
 		if err != nil {
 			if ctx.Err() != nil {
 				return nil, ctx.Err()
 			}
 			lastErr = err
-			if attempt == maxRetries {
-				break
-			}
-			if waitErr := sleepCtx(ctx, backoffDuration(attempt, "")); waitErr != nil {
-				return nil, waitErr
-			}
 			continue
 		}
-
-		respBody, readErr := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+		respBody, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 		resp.Body.Close()
-		if readErr != nil {
-			lastErr = readErr
-			if attempt == maxRetries {
-				break
-			}
-			if waitErr := sleepCtx(ctx, backoffDuration(attempt, "")); waitErr != nil {
-				return nil, waitErr
-			}
+		if err != nil {
+			lastErr = err
 			continue
 		}
-
 		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
 			return respBody, nil
 		}
-
-		retryable := resp.StatusCode == 408 || resp.StatusCode == 429 || resp.StatusCode == 529 || (resp.StatusCode >= 500 && resp.StatusCode <= 599)
 		snippet := string(respBody)
 		if len(snippet) > 300 {
 			snippet = snippet[:300]
 		}
-		lastErr = fmt.Errorf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(snippet))
+		lastErr = httpError{fmt.Errorf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(snippet)), resp.Header.Get("Retry-After")}
+		retryable := resp.StatusCode == 408 || resp.StatusCode == 429 || resp.StatusCode >= 500 && resp.StatusCode <= 599
 		if !retryable || attempt == maxRetries {
 			return nil, lastErr
 		}
-		if waitErr := sleepCtx(ctx, backoffDuration(attempt, resp.Header.Get("Retry-After"))); waitErr != nil {
-			return nil, waitErr
-		}
 	}
 	return nil, fmt.Errorf("upstream failed after %d retries: %w", maxRetries, lastErr)
+}
+
+// httpError is a non-2xx reply, carrying its Retry-After for the next wait.
+type httpError struct {
+	error
+	retryAfter string
+}
+
+func retryAfter(err error) string {
+	if he, ok := err.(httpError); ok {
+		return he.retryAfter
+	}
+	return ""
 }
 
 func backoffDuration(attempt int, retryAfter string) time.Duration {

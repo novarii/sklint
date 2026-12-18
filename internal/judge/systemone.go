@@ -2,9 +2,6 @@ package judge
 
 import (
 	"context"
-	"encoding/json"
-	"fmt"
-	"net/http"
 
 	"github.com/novarii/sklint/internal/circuit"
 	"github.com/novarii/sklint/internal/markdown"
@@ -12,17 +9,7 @@ import (
 
 // SystemOneJudge implements the universal POST /v1/systemone wire protocol used by
 // TypeSafe Jev, OpenRouter, Liquid AI, Nace AI, Fastino, Azure Foundry, and local Nemotron.
-type SystemOneJudge struct {
-	provider   string
-	endpoint   string
-	model      string
-	apiKey     string
-	client     *http.Client
-	maxRetries int
-}
-
-func (j *SystemOneJudge) Provider() string { return j.provider }
-func (j *SystemOneJudge) Model() string    { return j.model }
+type SystemOneJudge struct{ driver }
 
 type sysOneRequest struct {
 	Model     string                      `json:"model"`
@@ -36,6 +23,7 @@ type sysOneNoulSchema struct {
 	Criteria     map[string]string `json:"criteria"`
 }
 
+// sysOneResponse is also Gemini's reply shape (which never sets Nouls).
 type sysOneResponse struct {
 	Model   string                       `json:"model"`
 	Answers map[string]sysOneAnswerEntry `json:"answers"`
@@ -46,55 +34,30 @@ type sysOneAnswerEntry struct {
 	Noul *float64 `json:"noul"`
 }
 
+func nouls(src map[string]sysOneAnswerEntry) map[string]*float64 {
+	got := make(map[string]*float64, len(src))
+	for id, a := range src {
+		got[id] = a.Noul
+	}
+	return got
+}
+
 func (j *SystemOneJudge) Evaluate(ctx context.Context, b markdown.Block, qs []circuit.Question) (Result, error) {
 	qMap := make(map[string]sysOneNoulSchema, len(qs))
 	for _, q := range qs {
 		qMap[q.ID] = sysOneNoulSchema{
 			Type:         "noul",
 			Instructions: q.Instructions,
-			Criteria: map[string]string{
-				"true":  q.TrueDescription,
-				"false": q.FalseDescription,
-			},
+			Criteria:     map[string]string{"true": q.TrueDescription, "false": q.FalseDescription},
 		}
 	}
-	reqBody, err := json.Marshal(sysOneRequest{
-		Model:     j.model,
-		State:     buildStateMap(b),
-		Questions: qMap,
-	})
-	if err != nil {
+	var resp sysOneResponse
+	if err := j.post(ctx, j.provider, j.bearer(), sysOneRequest{Model: j.model, State: buildStateMap(b), Questions: qMap}, &resp); err != nil {
 		return Result{}, err
 	}
-
-	headers := map[string]string{}
-	if j.apiKey != "" {
-		headers["Authorization"] = "Bearer " + j.apiKey
-	}
-	raw, err := doJSONWithRetry(ctx, j.client, j.endpoint, headers, reqBody, j.maxRetries)
-	if err != nil {
-		return Result{}, fmt.Errorf("%s evaluate failed: %w", j.provider, err)
-	}
-
-	var parsed sysOneResponse
-	if err := json.Unmarshal(raw, &parsed); err != nil {
-		return Result{}, fmt.Errorf("%s invalid JSON response: %w", j.provider, err)
-	}
-	src := parsed.Answers
+	src := resp.Answers
 	if len(src) == 0 {
-		src = parsed.Nouls
+		src = resp.Nouls
 	}
-	got := make(map[string]*float64, len(src))
-	for id, a := range src {
-		got[id] = a.Noul
-	}
-	scores, err := completeScores(j.provider, qs, got)
-	if err != nil {
-		return Result{}, err
-	}
-	mod := parsed.Model
-	if mod == "" {
-		mod = j.model
-	}
-	return Result{Scores: scores, Model: mod}, nil
+	return j.result(qs, nouls(src), resp.Model)
 }

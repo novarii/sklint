@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"net/http"
 	"strings"
 
 	"github.com/novarii/sklint/internal/circuit"
@@ -13,17 +12,7 @@ import (
 
 // OpenAICompatJudge is the universal fallback for fast strict-JSON chat-completions endpoints
 // (Groq, Cerebras, Ollama, vLLM, OpenRouter LLMs) when no native decision-model key is configured.
-type OpenAICompatJudge struct {
-	provider   string
-	endpoint   string
-	model      string
-	apiKey     string
-	client     *http.Client
-	maxRetries int
-}
-
-func (j *OpenAICompatJudge) Provider() string { return j.provider }
-func (j *OpenAICompatJudge) Model() string    { return j.model }
+type OpenAICompatJudge struct{ driver }
 
 func (j *OpenAICompatJudge) Evaluate(ctx context.Context, b markdown.Block, qs []circuit.Question) (Result, error) {
 	props := make(map[string]any, len(qs))
@@ -74,20 +63,6 @@ func (j *OpenAICompatJudge) Evaluate(ctx context.Context, b markdown.Block, qs [
 			},
 		},
 	}
-	reqBytes, err := json.Marshal(body)
-	if err != nil {
-		return Result{}, err
-	}
-
-	headers := map[string]string{}
-	if j.apiKey != "" {
-		headers["Authorization"] = "Bearer " + j.apiKey
-	}
-	raw, err := doJSONWithRetry(ctx, j.client, j.endpoint, headers, reqBytes, j.maxRetries)
-	if err != nil {
-		return Result{}, fmt.Errorf("%s chat-compat evaluate failed: %w", j.provider, err)
-	}
-
 	var resp struct {
 		Model   string `json:"model"`
 		Choices []struct {
@@ -96,8 +71,8 @@ func (j *OpenAICompatJudge) Evaluate(ctx context.Context, b markdown.Block, qs [
 			} `json:"message"`
 		} `json:"choices"`
 	}
-	if err := json.Unmarshal(raw, &resp); err != nil {
-		return Result{}, fmt.Errorf("%s invalid response JSON: %w", j.provider, err)
+	if err := j.post(ctx, j.provider+" chat-compat", j.bearer(), body, &resp); err != nil {
+		return Result{}, err
 	}
 	if len(resp.Choices) == 0 {
 		return Result{}, fmt.Errorf("%s returned empty choices", j.provider)
@@ -128,13 +103,5 @@ func (j *OpenAICompatJudge) Evaluate(ctx context.Context, b markdown.Block, qs [
 		}
 		got[q.ID] = &p
 	}
-	scores, err := completeScores(j.provider, qs, got)
-	if err != nil {
-		return Result{}, err
-	}
-	mod := resp.Model
-	if mod == "" {
-		mod = j.model
-	}
-	return Result{Scores: scores, Model: mod}, nil
+	return j.result(qs, got, resp.Model)
 }

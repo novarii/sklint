@@ -131,7 +131,7 @@ func (l *lazyJudge) CacheID() string {
 func newLazyJudge(cf commonFlags) (*lazyJudge, error) {
 	prov := cf.provider
 	if prov == "" {
-		prov = autoDetectProviderFast()
+		prov = judge.AutoDetectProvider()
 	}
 	spec, ok := judge.LookupProvider(prov)
 	if !ok {
@@ -153,16 +153,6 @@ func newLazyJudge(cf commonFlags) (*lazyJudge, error) {
 		provider: spec.Name,
 		model:    mod,
 	}, nil
-}
-
-func autoDetectProviderFast() string {
-	for _, name := range judge.AutoDetectOrder {
-		spec, _ := judge.LookupProvider(name)
-		if strings.TrimSpace(os.Getenv(spec.EnvKey)) != "" {
-			return name
-		}
-	}
-	return "typesafe"
 }
 
 func (l *lazyJudge) Provider() string { return l.provider }
