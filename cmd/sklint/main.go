@@ -1030,6 +1030,16 @@ func effectiveContent(dest, upstreamMD string, keepExistingFM bool, stderr io.Wr
 	if err != nil {
 		return "", fmt.Errorf("can't read %s to keep its frontmatter (use --update-frontmatter to replace it): %w", dest, err)
 	}
+	// Keeping frontmatter we can't parse would mean silently replacing it
+	// (on disk) or stacking a second block on top of it (upstream): refuse.
+	ex := strings.ReplaceAll(string(existing), "\r\n", "\n")
+	if markdown.StartsLikeFrontmatter(ex) && !markdown.HasFrontmatter(ex) {
+		return "", fmt.Errorf("can't parse the frontmatter of %s to keep it; fix it, or use --update-frontmatter to replace it", dest)
+	}
+	up := strings.ReplaceAll(upstreamMD, "\r\n", "\n")
+	if markdown.HasFrontmatter(ex) && markdown.StartsLikeFrontmatter(up) && !markdown.HasFrontmatter(up) {
+		return "", fmt.Errorf("upstream starts with --- but its frontmatter can't be parsed; refusing to add a second frontmatter block to %s (use --update-frontmatter to take upstream as is)", dest)
+	}
 	merged, oldFM, newFM, changed := markdown.SpliceFrontmatter(string(existing), upstreamMD)
 	if changed && stderr != nil {
 		fmt.Fprintf(stderr, "note: kept the on-disk YAML frontmatter of %s to protect harness prompt caches (re-run with --update-frontmatter between sessions to apply):\n%s",

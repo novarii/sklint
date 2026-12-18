@@ -301,3 +301,22 @@ func TestOwnRewriteTrustedOnlyForTrackedSource(t *testing.T) {
 		t.Fatalf("untracked lint: %v", c)
 	}
 }
+
+func TestUnparseableFrontmatterIsNeverReplacedOrStacked(t *testing.T) {
+	dir := t.TempDir()
+	p := filepath.Join(dir, "SKILL.md")
+	// On disk: starts with --- but isn't frontmatter we can parse.
+	_ = os.WriteFile(p, []byte("---\nname: demo\nThis line is not YAML.\n---\nBody.\n"), 0o644)
+	if _, err := effectiveContent(p, "---\nname: demo\ndescription: up\n---\nNew.\n", true, nil); err == nil || !strings.Contains(err.Error(), "can't parse") {
+		t.Fatalf("unparseable on-disk frontmatter replaced: %v", err)
+	}
+	// --update-frontmatter takes upstream as is.
+	if got, err := effectiveContent(p, "---\nname: demo\ndescription: up\n---\nNew.\n", false, nil); err != nil || !strings.HasPrefix(got, "---\nname: demo\ndescription: up") {
+		t.Fatalf("update-frontmatter: %q %v", got, err)
+	}
+	// Upstream starts with --- but can't be parsed: no second block on top.
+	_ = os.WriteFile(p, []byte("---\nname: demo\ndescription: local\n---\nBody.\n"), 0o644)
+	if got, err := effectiveContent(p, "---\nname: demo\nNot YAML here.\n---\nNew.\n", true, nil); err == nil {
+		t.Fatalf("stacked frontmatter: %q", got)
+	}
+}
