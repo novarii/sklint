@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -318,5 +319,91 @@ func TestUnparseableFrontmatterIsNeverReplacedOrStacked(t *testing.T) {
 	_ = os.WriteFile(p, []byte("---\nname: demo\ndescription: local\n---\nBody.\n"), 0o644)
 	if got, err := effectiveContent(p, "---\nname: demo\nNot YAML here.\n---\nNew.\n", true, nil); err == nil {
 		t.Fatalf("stacked frontmatter: %q", got)
+	}
+}
+
+func TestRollbackRestoresThroughSymlinkAndOnlyWhenWritten(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Getuid() == 0 {
+		t.Skip("needs Unix permissions")
+	}
+	dir := t.TempDir()
+	real := filepath.Join(dir, "store", "SKILL.md")
+	_ = os.MkdirAll(filepath.Dir(real), 0o755)
+	_ = os.WriteFile(real, []byte("old\n"), 0o644)
+	link := filepath.Join(dir, "skills", "demo", "SKILL.md")
+	_ = os.MkdirAll(filepath.Dir(link), 0o755)
+	if err := os.Symlink(real, link); err != nil {
+		t.Fatal(err)
+	}
+	lockDir := filepath.Join(dir, "lock")
+	lock := filepath.Join(lockDir, "lock.json")
+	_ = os.MkdirAll(lockDir, 0o755)
+	_ = upstream.SaveLockfile(lock, &upstream.Lockfile{Version: 1, Skills: map[string]upstream.LockEntry{}})
+	unlock, _ := upstream.LockLockfile(lock) // creates lock.json.lock
+	unlock()
+	_ = os.Chmod(lockDir, 0o555) // the lockfile can't be saved
+	defer os.Chmod(lockDir, 0o755)
+	_, err := commitSkill(skillCommit{
+		lockPath: lock, name: "demo", dest: link, before: fileDigest(link),
+		content: "new\n", command: "update", verify: func(*upstream.Lockfile) error { return nil },
+	})
+	if err == nil || !strings.Contains(err.Error(), "restored") {
+		t.Fatalf("expected a restore, got %v", err)
+	}
+	if fi, _ := os.Lstat(link); fi.Mode()&os.ModeSymlink == 0 {
+		t.Fatal("symlink replaced by a copy")
+	}
+	if b, _ := os.ReadFile(real); string(b) != "old\n" {
+		t.Fatalf("target not restored: %q", b)
+	}
+	// Nothing written: nothing restored (and the message says so).
+	_, err = commitSkill(skillCommit{
+		lockPath: lock, name: "demo", dest: link, before: fileDigest(link),
+		content: "old\n", command: "update", verify: func(*upstream.Lockfile) error { return nil },
+	})
+	if err == nil || !strings.Contains(err.Error(), "unchanged") {
+		t.Fatalf("got %v", err)
+	}
+	_ = os.Chmod(lockDir, 0o755)
+	// An unreadable destination can't be snapshotted: refused clearly.
+	_ = os.Chmod(real, 0o200)
+	defer os.Chmod(real, 0o644)
+	_, err = commitSkill(skillCommit{
+		lockPath: lock, name: "demo", dest: link, before: fileDigest(link),
+		content: "new\n", command: "update", verify: func(*upstream.Lockfile) error { return nil },
+	})
+	if err == nil || !strings.Contains(err.Error(), "restore") || strings.Contains(err.Error(), "--update-frontmatter") {
+		t.Fatalf("unreadable dest: %v", err)
+	}
+}
+
+func TestCaseOnlyDifferentPathsCollide(t *testing.T) {
+	dir := t.TempDir()
+	probe := filepath.Join(dir, "Probe")
+	_ = os.WriteFile(probe, nil, 0o644)
+	_, err := os.Stat(filepath.Join(dir, "pROBE"))
+	insensitive := err == nil
+	if got := caseInsensitiveAt(filepath.Join(dir, "x", "y")); got != insensitive {
+		t.Fatalf("detected %v, filesystem says %v", got, insensitive)
+	}
+	a, b := filepath.Join(dir, "new", "SKILL.md"), filepath.Join(dir, "NEW", "skill.md")
+	if sameFile(a, b) != insensitive {
+		t.Fatalf("sameFile(%s, %s) = %v on a case-insensitive=%v volume", a, b, !insensitive, insensitive)
+	}
+	if err := checkOutputs(map[string]string{"-o": a, "--html": b}); (err != nil) != insensitive {
+		t.Fatalf("checkOutputs: %v", err)
+	}
+}
+
+func TestUpdateRefusesSharedDestinations(t *testing.T) {
+	dir := t.TempDir()
+	lock := filepath.Join(dir, "lock.json")
+	writeLock(t, lock, map[string][2]string{
+		"one": {"https://x.example/a.md", filepath.Join(dir, "s", "SKILL.md")},
+		"two": {"https://x.example/b.md", filepath.Join(dir, "s", "..", "s", "SKILL.md")},
+	})
+	err := runUpdate([]string{"--provider", "typesafe", "--api-key", "k", "--lockfile", lock, "--retries", "0"})
+	if err == nil || !strings.Contains(err.Error(), "one = two") {
+		t.Fatalf("got %v", err)
 	}
 }

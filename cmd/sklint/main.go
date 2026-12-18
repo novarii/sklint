@@ -12,12 +12,14 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/novarii/sklint/internal/cache"
@@ -933,7 +935,51 @@ func sameFile(a, b string) bool {
 	}
 	fa, ea := os.Stat(a)
 	fb, eb := os.Stat(b)
-	return ea == nil && eb == nil && os.SameFile(fa, fb)
+	if ea == nil && eb == nil {
+		return os.SameFile(fa, fb)
+	}
+	// A path that doesn't exist yet may still name the other file on a
+	// case-insensitive volume (SKILL.md vs skill.md).
+	return strings.EqualFold(ra, rb) && caseInsensitiveAt(ra)
+}
+
+// caseInsensitiveAt reports whether the filesystem holding p (judged at its
+// nearest existing ancestor) ignores case: the ancestor is found again under
+// its name with the case swapped. When unsure, it answers like the
+// platform's default volumes (yes on macOS and Windows).
+func caseInsensitiveAt(p string) bool {
+	unsure := runtime.GOOS == "darwin" || runtime.GOOS == "windows"
+	for cur := p; ; {
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return unsure
+		}
+		fi, err := os.Stat(cur)
+		if err != nil {
+			cur = parent
+			continue
+		}
+		base := filepath.Base(cur)
+		swapped := swapCase(base)
+		if swapped == base {
+			cur = parent // no letters to test with; try further up
+			continue
+		}
+		other, err := os.Stat(filepath.Join(parent, swapped))
+		if err != nil {
+			return false
+		}
+		return os.SameFile(fi, other)
+	}
+}
+
+func swapCase(s string) string {
+	return strings.Map(func(r rune) rune {
+		if unicode.IsUpper(r) {
+			return unicode.ToLower(r)
+		}
+		return unicode.ToUpper(r)
+	}, s)
 }
 
 // canonical resolves symlinks in the nearest existing parent of p.
@@ -1246,6 +1292,10 @@ func runUpdate(args []string) error {
 			return err
 		}
 	}
+	// Two entries writing one file would overwrite each other's result.
+	if clash := clashingSkills(lf); len(clash) > 0 {
+		return fmt.Errorf("lockfile entries share a destination: %s; fix %s before updating", strings.Join(clash, ", "), cf.lockfile)
+	}
 
 	ctx := context.Background()
 	httpClient := judge.NewHTTPClient(cf.timeout())
@@ -1352,6 +1402,21 @@ func runUpdate(args []string) error {
 	return nil
 }
 
+// clashingSkills lists pairs of tracked skills ("a = b") whose destinations
+// are the same file.
+func clashingSkills(lf *upstream.Lockfile) []string {
+	names := slices.Sorted(maps.Keys(lf.Skills))
+	var out []string
+	for i, a := range names {
+		for _, b := range names[i+1:] {
+			if sameFile(upstream.ExpandPath(lf.Skills[a].Dest), upstream.ExpandPath(lf.Skills[b].Dest)) {
+				out = append(out, a+" = "+b)
+			}
+		}
+	}
+	return out
+}
+
 // skillCommit is one skill for commitSkill to install and record.
 type skillCommit struct {
 	lockPath string             // lockfile path
@@ -1387,9 +1452,18 @@ func commitSkill(c skillCommit) (bool, error) {
 	if fileDigest(dest) != c.before {
 		return false, fmt.Errorf("%s changed while the new version was being judged; re-run %s", dest, c.command)
 	}
+	// Outputs may have appeared since the run checked them (a new symlink,
+	// a lockfile moved into place): check again under the lock.
+	if err := checkOutputs(map[string]string{"skill " + c.name: dest, "--lockfile": c.lockPath}); err != nil {
+		return false, err
+	}
+	// Write and restore the file itself, never replacing a symlink with a copy.
+	if real, err := filepath.EvalSymlinks(dest); err == nil {
+		dest = real
+	}
 	restore, err := snapshotFile(dest)
 	if err != nil {
-		return false, err
+		return false, fmt.Errorf("can't read %s to be able to restore it if the lockfile can't be saved; not written: %w", dest, err)
 	}
 	written, err := writeFileIfChanged(dest, []byte(c.content))
 	if err != nil {
@@ -1399,6 +1473,9 @@ func commitSkill(c skillCommit) (bool, error) {
 	entry.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
 	lf.Skills[c.name] = entry
 	if err := upstream.SaveLockfile(c.lockPath, lf); err != nil {
+		if !written {
+			return false, fmt.Errorf("saving the lockfile failed (%s was unchanged): %w", dest, err)
+		}
 		if rerr := restore(); rerr != nil {
 			return false, fmt.Errorf("saving the lockfile failed (%v) and restoring %s failed too: %v", err, dest, rerr)
 		}
@@ -1421,7 +1498,7 @@ func fileDigest(path string) string {
 }
 
 // snapshotFile returns a function that puts path back as it is now
-// (removing it if it doesn't exist yet).
+// (removing it if it doesn't exist yet). path must be the physical file.
 func snapshotFile(path string) (func() error, error) {
 	b, err := os.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {
