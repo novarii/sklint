@@ -10,6 +10,18 @@ import (
 	"github.com/novarii/sklint/internal/circuit"
 )
 
+// tabPills lists, in display order, the per-action count pills on a tab and
+// the CSS class each one uses.
+var tabPills = []struct {
+	action string // key in Report.Counts
+	class  string // pill-<class>
+}{
+	{action: "BLOCK", class: "strip"},
+	{action: "REWRITE", class: "rewrite"},
+	{action: "STRIP", class: "strip"},
+	{action: "REVIEW", class: "warn"},
+}
+
 func WriteHTML(reports []Report, outPath string) error {
 	var tabs, panels strings.Builder
 
@@ -26,9 +38,9 @@ func WriteHTML(reports []Report, outPath string) error {
 		if rep.Error != "" {
 			tabs.WriteString(`<span class="pill pill-strip">error</span>`)
 		} else {
-			for _, p := range [][2]string{{"BLOCK", "strip"}, {"REWRITE", "rewrite"}, {"STRIP", "strip"}, {"REVIEW", "warn"}} {
-				if n := c[p[0]]; n > 0 {
-					fmt.Fprintf(&tabs, `<span class="pill pill-%s">%d %s</span>`, p[1], n, strings.ToLower(p[0]))
+			for _, p := range tabPills {
+				if n := c[p.action]; n > 0 {
+					fmt.Fprintf(&tabs, `<span class="pill pill-%s">%d %s</span>`, p.class, n, strings.ToLower(p.action))
 				}
 			}
 			if changed == 0 {
@@ -76,7 +88,10 @@ func WriteHTML(reports []Report, outPath string) error {
 				for _, f := range it.Facts.TrueList() {
 					fmt.Fprintf(&fTags, `<span class="fact-tag">%s</span>`, html.EscapeString(f))
 				}
-				openAttr := "open" // every changed row (isChanged) starts expanded
+				openAttr := ""
+				if act == circuit.ActionStrip || act == circuit.ActionBlock || act == circuit.ActionRewrite || act == circuit.ActionReview {
+					openAttr = "open"
+				}
 				jHTML := jRows.String()
 				if jHTML == "" {
 					jHTML = `<div class="muted">decided by code alone (no model scores)</div>`

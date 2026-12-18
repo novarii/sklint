@@ -641,7 +641,7 @@ func PruneDanglingHRs(items []ItemResult) {
 			continue
 		}
 		// Redundant HR adjacent to removed section that would now collide with another HR.
-		if hasRemovedAfter && isHR(items[nextSurviving]) {
+		if hasRemovedAfter && nextSurviving != -1 && isHR(items[nextSurviving]) {
 			prune("Redundant horizontal rule left adjacent to another divider after stripping section.")
 			continue
 		}
@@ -673,7 +673,13 @@ func PruneDanglingHRs(items []ItemResult) {
 func PruneEmptyHeadings(items []ItemResult) {
 	for i := len(items) - 1; i >= 0; i-- {
 		it := items[i]
-		if it.Block.Kind != markdown.KindHeading || (it.Decision.Action != ActionKeep && it.Decision.Action != ActionReview) || it.Scores["is_essential_usage_doc"] >= 0.75 {
+		if it.Block.Kind != markdown.KindHeading {
+			continue
+		}
+		if it.Decision.Action != ActionKeep && it.Decision.Action != ActionReview {
+			continue
+		}
+		if it.Scores["is_essential_usage_doc"] >= 0.75 {
 			continue
 		}
 		lvl := markdown.HeadingLevel(it.Block.Text)
@@ -692,7 +698,11 @@ func PruneEmptyHeadings(items []ItemResult) {
 			}
 		}
 		if hasChildren && allRemoved {
-			items[i].Decision = Decision{Action: ActionStrip, Rule: "g_prune_empty_heading", Note: "All blocks under this heading were stripped."}
+			items[i].Decision = Decision{
+				Action: ActionStrip,
+				Rule:   "g_prune_empty_heading",
+				Note:   "All blocks under this heading were stripped.",
+			}
 		}
 	}
 }

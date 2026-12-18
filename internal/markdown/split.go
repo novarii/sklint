@@ -265,9 +265,19 @@ func Split(content string) []Block {
 	blocks := make([]Block, 0, 64)
 	i := 0
 	var meta SkillMeta
+	// add appends a block carrying the skill's name and description.
 	add := func(start, end int, heading string, kind BlockKind, code bool, text string) {
-		blocks = append(blocks, Block{Index: len(blocks), StartLine: start, EndLine: end, Heading: heading, Kind: kind, IsCode: code,
-			Text: text, SkillName: meta.Name, SkillDescription: meta.Description})
+		blocks = append(blocks, Block{
+			Index:            len(blocks),
+			StartLine:        start,
+			EndLine:          end,
+			Heading:          heading,
+			Kind:             kind,
+			IsCode:           code,
+			Text:             text,
+			SkillName:        meta.Name,
+			SkillDescription: meta.Description,
+		})
 	}
 
 	// Optional YAML frontmatter
