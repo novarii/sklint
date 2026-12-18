@@ -1,6 +1,6 @@
 # sklint
 
-Audits third-party agent `SKILL.md` files and removes the bad parts: prompt injections, self-update instructions, feedback nags and upsells. It edits exact line ranges and never rewrites text with an LLM, so everything else stays byte-for-byte identical.
+Audits third-party agent `SKILL.md` files and removes the bad parts: prompt injections, self-update instructions, feedback nags and upsells. It edits exact line ranges and never rewrites text with an LLM, so untouched lines stay byte-for-byte identical; only blank lines around removed text may be dropped.
 
 ## How it works
 
@@ -52,6 +52,8 @@ sklint providers                                 # list backends; pick one with 
 - `0`: done. Plain `lint` only reports.
 - `1`: operational error (network, bad key). It takes precedence: an incomplete audit is never a pass.
 - `3`: with `--ci`, a finding: `BLOCK`, `STRIP` or `REWRITE` for `lint`, and `BLOCK` for the other commands.
+
+Without `--ci`, `pull`, `update` and `strip -w` exit `1` when they refuse to write because of a `BLOCK`.
 
 `pull`, `update` and `strip -w` always refuse to write a file with a `BLOCK`.
 
