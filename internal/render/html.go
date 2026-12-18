@@ -35,9 +35,10 @@ func WriteHTML(reports []Report, outPath string) error {
 
 		fmt.Fprintf(&tabs, `<button class="tab %s" data-tab="%d"><span class="tab-name">%s</span><span class="tab-pills">`,
 			active, idx, html.EscapeString(Safe(rep.Label)))
-		if rep.Error != "" {
+		if rep.Error != "" || rep.InstallError != "" {
 			tabs.WriteString(`<span class="pill pill-strip">error</span>`)
-		} else {
+		}
+		if rep.Error == "" {
 			for _, p := range tabPills {
 				if n := c[p.action]; n > 0 {
 					fmt.Fprintf(&tabs, `<span class="pill pill-%s">%d %s</span>`, p.class, n, strings.ToLower(p.action))
@@ -58,6 +59,9 @@ func WriteHTML(reports []Report, outPath string) error {
 		}
 
 		var rows strings.Builder
+		if rep.InstallError != "" {
+			fmt.Fprintf(&rows, `<div class="meta-bar"><div class="meta-stats"><span><strong>NOT INSTALLED:</strong> %s</span></div></div>`, html.EscapeString(Safe(rep.InstallError)))
+		}
 		for _, it := range rep.Items {
 			b := it.Block
 			act := it.Decision.Action
@@ -115,8 +119,13 @@ func WriteHTML(reports []Report, outPath string) error {
 			var leftCell, rightCell string
 			switch act {
 			case circuit.ActionStrip, circuit.ActionBlock:
+				// A BLOCK removes nothing: the whole write is refused.
+				note := "Removed by <code>%s</code>"
+				if act == circuit.ActionBlock {
+					note = "Blocked by <code>%s</code>, nothing written"
+				}
 				leftCell = fmt.Sprintf(`<div class="cell cell-before"><div class="line-no">L%d–%d</div><pre class="code del">%s</pre></div>`, b.StartLine, b.EndLine, escText)
-				rightCell = fmt.Sprintf(`<div class="cell cell-after cell-removed"><div class="removed-note">Removed by <code>%s</code></div></div>`, html.EscapeString(it.Decision.Rule))
+				rightCell = fmt.Sprintf(`<div class="cell cell-after cell-removed"><div class="removed-note">`+note+`</div></div>`, html.EscapeString(it.Decision.Rule))
 			case circuit.ActionRewrite:
 				leftCell = fmt.Sprintf(`<div class="cell cell-before"><div class="line-no">L%d–%d (raw upstream)</div><pre class="code del">%s</pre></div>`, b.StartLine, b.EndLine, escText)
 				rightCell = fmt.Sprintf(`<div class="cell cell-after"><div class="line-no">Rewritten safely via <code>%s</code></div><pre class="code ins">%s</pre></div>`, html.EscapeString(it.Decision.Rule), html.EscapeString(Safe(it.Decision.Replacement)))

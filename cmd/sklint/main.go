@@ -104,12 +104,14 @@ func (f commonFlags) semaphore() chan struct{} {
 
 // reorderFlags moves flags appearing after positional arguments ahead of them so
 // `sklint pull <url> -o <dest>` works just like `sklint pull -o <dest> <url>`.
+// Everything after `--` is positional; the result always ends the flags
+// with `--`, so a positional is never parsed as one.
 func reorderFlags(fs *flag.FlagSet, args []string) []string {
 	var flags, pos []string
 	for i := 0; i < len(args); i++ {
 		a := args[i]
 		if a == "--" {
-			pos = append(pos, args[i:]...)
+			pos = append(pos, args[i+1:]...)
 			break
 		}
 		if strings.HasPrefix(a, "-") && len(a) > 1 {
@@ -129,7 +131,7 @@ func reorderFlags(fs *flag.FlagSet, args []string) []string {
 		}
 		pos = append(pos, a)
 	}
-	return append(flags, pos...)
+	return append(append(flags, "--"), pos...)
 }
 
 func defaultLockfile() string {
@@ -316,15 +318,25 @@ func resolveSkillFilesSkipped(targets []string) ([]string, []string, error) {
 	// found are deduplicated, so the order of the targets doesn't matter.
 	var seenDir map[string]bool
 	seenFile := map[string]bool{}
+	var seenInfo []os.FileInfo
 	add := func(p string) {
 		real, err := filepath.EvalSymlinks(p)
 		if err != nil {
 			real = p
 		}
-		if !seenFile[real] {
-			seenFile[real] = true
-			files = append(files, p)
+		if seenFile[real] {
+			return
 		}
+		seenFile[real] = true
+		// One file under two names (SKILL.md and skill.md on a
+		// case-insensitive volume, hard links) is audited once.
+		if fi, err := os.Stat(p); err == nil {
+			if slices.ContainsFunc(seenInfo, func(o os.FileInfo) bool { return os.SameFile(o, fi) }) {
+				return
+			}
+			seenInfo = append(seenInfo, fi)
+		}
+		files = append(files, p)
 	}
 	// walk scans display (resolved to its real path). bound is the directory
 	// links must stay inside: the scanned directory, or a linked skill
@@ -447,6 +459,11 @@ func within(p, dir string) bool {
 // lockDest returns the destination as recorded in the lockfile: a ~/ path is
 // kept as written (portable across machines), anything else made absolute.
 func lockDest(p string) (string, error) {
+	if hasDotDot(p) {
+		// `..` after a symlink is relative to the link's target, never
+		// collapsed on the path as written.
+		return canonical(p), nil
+	}
 	if strings.HasPrefix(p, "~/") {
 		rest := filepath.Clean(p[2:])
 		if r := filepath.ToSlash(rest); r != "." && r != ".." && !strings.HasPrefix(r, "../") {
@@ -746,6 +763,24 @@ func runLint(args []string, stripMode bool) error {
 	if err != nil {
 		return err
 	}
+	if outFile != "" && len(files) > 1 {
+		return fmt.Errorf("-o can only be used with a single input file")
+	}
+	// -o naming the input itself (the same directory entry) is an in-place
+	// write, with its checks; another link to the same file is refused.
+	if outFile != "" && len(files) == 1 && sameFile(outFile, files[0]) {
+		if co, ci := canonical(outFile), canonical(files[0]); co != ci && !(strings.EqualFold(co, ci) && caseInsensitiveAt(co)) {
+			return fmt.Errorf("-o names a hard link to the input; use -w or a new path")
+		}
+		writeInPlace, outFile = true, ""
+	}
+	outputs := map[string]string{"--html": cf.htmlOut, "-o": outFile, "--lockfile": cf.lockfile}
+	for _, f := range files {
+		outputs["input "+f] = f
+	}
+	if err := checkOutputs(outputs); err != nil {
+		return err
+	}
 	if len(files) == 0 && len(skipped) == 0 {
 		// A report from an earlier run must not pass for this one.
 		if err := writeHTML(cf, []render.Report{}); err != nil {
@@ -753,28 +788,11 @@ func runLint(args []string, stripMode bool) error {
 		}
 		return fmt.Errorf("no SKILL.md files found")
 	}
-	if outFile != "" && len(files) > 1 {
-		return fmt.Errorf("-o can only be used with a single input file")
-	}
-	if cf.htmlOut != "" {
-		for _, f := range files {
-			if err := checkOutputs(map[string]string{"--html": cf.htmlOut, "input " + f: f}); err != nil {
-				return err
-			}
-		}
-		if err := checkOutputs(map[string]string{"--html": cf.htmlOut, "-o": outFile}); err != nil {
-			return err
-		}
-	}
 	// Destinations are checked before anything is judged.
 	if outFile != "" {
 		if err := checkDest(outFile); err != nil {
 			return err
 		}
-	}
-	// -o naming the input itself is an in-place write, with its checks.
-	if outFile != "" && len(files) == 1 && sameFile(outFile, files[0]) {
-		writeInPlace, outFile = true, ""
 	}
 	toStdout := stripMode && !writeInPlace && outFile == ""
 	if toStdout && !cf.jsonOut && len(files) > 1 {
@@ -922,11 +940,15 @@ func readSkillFile(path string) ([]byte, error) {
 }
 
 // checkDest refuses a destination sklint must not write before any work is
-// done: a broken symlink (a write would replace the link), or an existing
-// file larger than a skill may be (never read whole).
+// done: a broken symlink (a write would replace the link), anything but a
+// regular file (a FIFO would hang the read), or an existing file larger
+// than a skill may be (never read whole).
 func checkDest(path string) error {
 	real, err := upstream.RealPath(path)
 	if err != nil {
+		return err
+	}
+	if err := upstream.CheckRegular(real); err != nil {
 		return err
 	}
 	if fi, err := os.Stat(real); err == nil && fi.Size() > upstream.MaxSkillBytes {
@@ -986,7 +1008,7 @@ func sameFile(a, b string) bool {
 	if a == "" || b == "" {
 		return false
 	}
-	if filepath.Clean(a) == filepath.Clean(b) {
+	if !hasDotDot(a) && !hasDotDot(b) && filepath.Clean(a) == filepath.Clean(b) {
 		return true
 	}
 	ra, rb := canonical(a), canonical(b)
@@ -1042,29 +1064,47 @@ func swapCase(s string) string {
 	}, s)
 }
 
-// canonical resolves symlinks in the nearest existing parent of p.
+// hasDotDot reports whether p has a `..` component.
+func hasDotDot(p string) bool {
+	return slices.Contains(strings.FieldsFunc(p, isSep), "..")
+}
+
+func isSep(r rune) bool { return r < 0x80 && os.IsPathSeparator(uint8(r)) }
+
+// canonical is p's real path: walked one component at a time, each
+// existing one resolved through its symlinks before the next applies, so
+// `..` after a symlink goes up from the link's target, as the OS does.
+// What doesn't exist yet is attached as written.
 func canonical(p string) string {
-	abs, err := filepath.Abs(upstream.ExpandPath(p))
-	if err != nil {
-		return filepath.Clean(p)
-	}
-	// Resolve the nearest existing ancestor, then re-attach what doesn't exist yet.
-	var tail []string
-	cur := abs
-	for {
-		if r, err := filepath.EvalSymlinks(cur); err == nil {
-			for i := len(tail) - 1; i >= 0; i-- {
-				r = filepath.Join(r, tail[i])
-			}
-			return r
+	p = upstream.ExpandPath(p)
+	if !filepath.IsAbs(p) {
+		wd, err := os.Getwd()
+		if err != nil {
+			return filepath.Clean(p)
 		}
-		parent := filepath.Dir(cur)
-		if parent == cur {
-			return abs
-		}
-		tail = append(tail, filepath.Base(cur))
-		cur = parent
+		p = wd + string(filepath.Separator) + p // not Join: it would collapse `..`
 	}
+	vol := filepath.VolumeName(p)
+	cur := vol + string(filepath.Separator)
+	parts := strings.FieldsFunc(p[len(vol):], isSep)
+	for i, part := range parts {
+		switch part {
+		case ".":
+			continue
+		case "..":
+			cur = filepath.Dir(cur)
+			continue
+		}
+		next := filepath.Join(cur, part)
+		if _, err := os.Lstat(next); err != nil {
+			return filepath.Join(append([]string{cur}, parts[i:]...)...)
+		}
+		if r, err := filepath.EvalSymlinks(next); err == nil {
+			next = r
+		}
+		cur = next
+	}
+	return cur
 }
 
 // trackedOptions finds the lockfile entry installed at path and returns the
@@ -1096,6 +1136,12 @@ func checkOutputs(named map[string]string) error {
 	for role, p := range named {
 		if p != "" {
 			list = append(list, kv{role, p})
+		}
+	}
+	// A report is never written through a link: say so before any judging.
+	if h := named["--html"]; h != "" {
+		if fi, err := os.Lstat(h); err == nil && fi.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("--html %s is a symlink; refusing to write a report through it", h)
 		}
 	}
 	sort.Slice(list, func(i, j int) bool { return list[i].role < list[j].role })
@@ -1233,13 +1279,27 @@ func runPull(args []string) error {
 	if err := checkDest(dest); err != nil {
 		return err
 	}
-	if !dryRun {
-		lf, err := upstream.LoadLockfile(cf.lockfile)
-		if err != nil {
+	// What the destination and its lockfile entry hold before anything is
+	// fetched: the commit refuses if either changes meanwhile.
+	before := fileDigest(dest)
+	var prior upstream.LockEntry
+	tracked := false
+	if lf, err := upstream.LoadLockfile(cf.lockfile); err != nil {
+		if !dryRun {
 			return err
 		}
-		if err := checkLock(lf); err != nil {
-			return err
+	} else {
+		if !dryRun {
+			if err := checkLock(lf); err != nil {
+				return err
+			}
+		}
+		prior, tracked = lf.Skills[name]
+		// The report must not overwrite any installed skill.
+		for n, e := range lf.Skills {
+			if err := checkOutputs(map[string]string{"skill " + n: upstream.ExpandPath(e.Dest), "--html": cf.htmlOut}); err != nil {
+				return err
+			}
 		}
 	}
 
@@ -1252,7 +1312,6 @@ func runPull(args []string) error {
 	if err != nil {
 		return err
 	}
-	before := fileDigest(dest)
 	content, err := effectiveContent(dest, fetched.Content, fm.keepExisting(), os.Stderr)
 	if err != nil {
 		return err
@@ -1261,6 +1320,33 @@ func runPull(args []string) error {
 	rep, err := analyzeContent(ctx, name, redact.URL(rawURL), opts, content, j, cache.New(""), cf.semaphore(), cf.noCache)
 	if err != nil {
 		return err
+	}
+	var written bool
+	var installErr error
+	switch {
+	case rep.Counts["BLOCK"] > 0 || dryRun:
+	case emptied(rep):
+		installErr = errEmptied
+	default:
+		written, installErr = commitSkill(skillCommit{
+			lockPath: cf.lockfile,
+			name:     name,
+			entry:    lockEntry(rawURL, outPath, fetched, rep.AfterMD, policyID(mode, j)),
+			dest:     dest,
+			before:   before,
+			content:  rep.AfterMD,
+			command:  "pull",
+			verify: func(lf *upstream.Lockfile) error {
+				if cur, ok := lf.Skills[name]; ok != tracked || cur != prior {
+					return fmt.Errorf("lockfile entry %q changed by another sklint run meanwhile; re-run pull", name)
+				}
+				return checkLock(lf)
+			},
+		})
+	}
+	// The reports tell what was installed, so they follow the write.
+	if installErr != nil {
+		rep.InstallError = installErr.Error()
 	}
 	if err := writeHTML(cf, []render.Report{rep}); err != nil {
 		return err
@@ -1274,21 +1360,8 @@ func runPull(args []string) error {
 	if dryRun {
 		return nil
 	}
-	if emptied(rep) {
-		return errEmptied
-	}
-	written, err := commitSkill(skillCommit{
-		lockPath: cf.lockfile,
-		name:     name,
-		entry:    lockEntry(rawURL, outPath, fetched, rep.AfterMD, policyID(mode, j)),
-		dest:     dest,
-		before:   before,
-		content:  rep.AfterMD,
-		command:  "pull",
-		verify:   checkLock,
-	})
-	if err != nil {
-		return err
+	if installErr != nil {
+		return installErr
 	}
 	if written {
 		status(cf, "saved clean skill -> %s (tracked in %s)", dest, cf.lockfile)
@@ -1462,8 +1535,13 @@ func runUpdate(args []string) error {
 		if dryRun {
 			continue
 		}
+		// The report tells what was installed.
+		installFailed := func(err error) {
+			reports[len(reports)-1].InstallError = err.Error()
+			recordAndPrintFailure(name, err)
+		}
 		if emptied(rep) {
-			recordAndPrintFailure(name, errEmptied)
+			installFailed(errEmptied)
 			continue
 		}
 		// Refuse when the entry changed since this run read it (a concurrent
@@ -1485,7 +1563,7 @@ func runUpdate(args []string) error {
 			verify:   unchanged,
 		})
 		if err != nil {
-			recordAndPrintFailure(name, err)
+			installFailed(err)
 			continue
 		}
 		if !written {
@@ -1573,6 +1651,10 @@ func commitSkill(c skillCommit) (bool, error) {
 	if err != nil {
 		return false, fmt.Errorf("can't read %s to be able to restore it if the lockfile can't be saved; not written: %w", dest, err)
 	}
+	// Upstream emptied to its frontmatter never replaces a skill with a body.
+	if cur, err := readSkillFile(dest); err == nil && bodyEmpty(c.content) && !bodyEmpty(string(cur)) {
+		return false, fmt.Errorf("upstream has no content outside its frontmatter; refusing to replace %s", dest)
+	}
 	written, err := writeFileIfChanged(dest, []byte(c.content))
 	if err != nil {
 		return false, err
@@ -1590,6 +1672,13 @@ func commitSkill(c skillCommit) (bool, error) {
 		return false, fmt.Errorf("saving the lockfile failed; %s was restored: %w", dest, err)
 	}
 	return written, nil
+}
+
+// bodyEmpty reports whether a skill has nothing outside its frontmatter.
+func bodyEmpty(content string) bool {
+	content = strings.TrimPrefix(strings.ReplaceAll(content, "\r\n", "\n"), "\ufeff")
+	_, rest, _ := markdown.ExtractFrontmatter(content)
+	return strings.TrimSpace(rest) == ""
 }
 
 // fileDigest identifies a file's current content: "" when it doesn't exist,

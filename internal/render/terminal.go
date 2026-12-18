@@ -23,8 +23,11 @@ type Report struct {
 	Counts      map[string]int       `json:"counts"`
 	Items       []circuit.ItemResult `json:"items"`
 	Error       string               `json:"error,omitempty"`
-	AfterMD     string               `json:"-"`
-	Input       string               `json:"-"`
+	// InstallError: the analysis succeeded but writing or recording the
+	// result failed; nothing (or the old copy) is installed.
+	InstallError string `json:"install_error,omitempty"`
+	AfterMD      string `json:"-"`
+	Input        string `json:"-"`
 }
 
 // Safe makes untrusted text printable: control characters (escape
@@ -58,6 +61,9 @@ func WriteTerminal(w io.Writer, rep Report, verbose bool) {
 	)
 	fmt.Fprintf(w, "Lines: %d -> %d | BLOCK=%d  REWRITE=%d  STRIP=%d  REVIEW=%d  KEEP=%d\n",
 		rep.BeforeLines, rep.AfterLines, c["BLOCK"], c["REWRITE"], c["STRIP"], c["REVIEW"], c["KEEP"])
+	if rep.InstallError != "" {
+		fmt.Fprintf(w, "NOT INSTALLED: %s\n", Safe(rep.InstallError))
+	}
 
 	for _, it := range rep.Items {
 		act := it.Decision.Action
