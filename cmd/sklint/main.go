@@ -1330,6 +1330,11 @@ func runPull(args []string) error {
 	checkLock := func(lf *upstream.Lockfile) error {
 		for n, e := range lf.Skills {
 			same := sameFile(upstream.ExpandPath(e.Dest), dest)
+			// The lockfile reader treats keys equal but for case as one key
+			// (a repeated key): such a name can never be saved alongside.
+			if n != name && strings.EqualFold(n, name) {
+				return fmt.Errorf("skill name %q differs only in case from the tracked %q; pass --name %s to re-pull it, or another --name", name, n, n)
+			}
 			if n == name && !same {
 				return fmt.Errorf("lockfile already tracks a skill named %q at %s; pass --name to track this one separately", name, e.Dest)
 			}

@@ -9,6 +9,7 @@ import (
 
 	"github.com/novarii/sklint/internal/cache"
 	"github.com/novarii/sklint/internal/circuit"
+	"github.com/novarii/sklint/internal/upstream"
 )
 
 // Item 3: an upstream of frontmatter and two consecutive thematic breaks
@@ -55,5 +56,38 @@ func TestBlockCountsNoDeletion(t *testing.T) {
 	}
 	if rep.AfterMD != src || rep.AfterLines != rep.BeforeLines {
 		t.Fatalf("BLOCK changed the sanitized text: %q (%d -> %d)", rep.AfterMD, rep.BeforeLines, rep.AfterLines)
+	}
+}
+
+// Item 1: skill names equal but for case are one lockfile key: the second
+// pull is refused and the lockfile still loads.
+func TestPullRefusesCaseCollidingName(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("SKLINT_CACHE_DIR", filepath.Join(dir, "cache"))
+	up := upstreamServing("---\nname: demo\ndescription: d\n---\nRun `demo`.\n")
+	defer up.Close()
+	js := judgeServer(t)
+	defer js.Close()
+	lock := filepath.Join(dir, "lock.json")
+	pull := func(name, dest string) error {
+		var err error
+		captureStdout(t, func() {
+			err = runPull(append([]string{up.URL + "/SKILL.md", "-o", dest, "--name", name}, judgeFlags(js, lock)...))
+		})
+		return err
+	}
+	if err := pull("Foo", filepath.Join(dir, "a", "SKILL.md")); err != nil {
+		t.Fatal(err)
+	}
+	err := pull("foo", filepath.Join(dir, "b", "SKILL.md"))
+	if err == nil || !strings.Contains(err.Error(), "differs only in case") {
+		t.Fatalf("case-colliding name: %v", err)
+	}
+	if _, serr := os.Stat(filepath.Join(dir, "b", "SKILL.md")); serr == nil {
+		t.Fatal("second skill installed")
+	}
+	lf, lerr := upstream.LoadLockfile(lock)
+	if lerr != nil || len(lf.Skills) != 1 {
+		t.Fatalf("lockfile: %v %v", lerr, lf)
 	}
 }

@@ -324,9 +324,18 @@ func SaveLockfile(path string, lf *Lockfile) error {
 	if err := regularOrMissing(path); err != nil {
 		return err
 	}
-	raw, err := json.MarshalIndent(lf, "", "  ")
+	out := *lf
+	if out.Skills == nil {
+		out.Skills = map[string]LockEntry{} // `null` would not load back
+	}
+	raw, err := json.MarshalIndent(&out, "", "  ")
 	if err != nil {
 		return err
+	}
+	// Never write a lockfile the next run could not read (two names equal
+	// but for case are one key to the reader).
+	if _, err := parseLockfile(raw); err != nil {
+		return fmt.Errorf("refusing to save lockfile %s: it would not load back: %w", path, err)
 	}
 	// Private: tracked URLs can carry access tokens. Always 0600, even if
 	// an older file was more open.
