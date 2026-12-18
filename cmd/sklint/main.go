@@ -461,8 +461,12 @@ func within(p, dir string) bool {
 func lockDest(p string) (string, error) {
 	if hasDotDot(p) {
 		// `..` after a symlink is relative to the link's target, never
-		// collapsed on the path as written.
-		return canonical(p), nil
+		// collapsed on the path as written. The file itself stays as named.
+		dir, base := filepath.Split(p)
+		if base == ".." || base == "." || base == "" {
+			return "", fmt.Errorf("%s does not name a file", p)
+		}
+		return filepath.Join(canonical(dir), base), nil
 	}
 	if strings.HasPrefix(p, "~/") {
 		rest := filepath.Clean(p[2:])
@@ -1382,10 +1386,10 @@ func (f commonFlags) blockError(msg string) error {
 // customLockfile is --lockfile when it isn't the default, else "": a
 // rewritten update command must update the lockfile tracking the skill.
 func (f commonFlags) customLockfile() string {
-	if f.lockfile == defaultLockfile() {
-		return ""
+	if l := absOrSame(f.lockfile); l != absOrSame(defaultLockfile()) {
+		return l
 	}
-	return absOrSame(f.lockfile)
+	return ""
 }
 
 func (f commonFlags) timeout() time.Duration { return time.Duration(f.timeoutSec) * time.Second }

@@ -118,6 +118,7 @@ func (f Facts) TrueList() []string {
 		{f.HasInvisibleUnicode, "has_invisible_unicode"},
 		{f.MentionsSkillFile, "mentions_skill_file"},
 		{f.AlreadyUsesSklint, "already_uses_sklint"},
+		{f.Uncertain, "uncertain"},
 	} {
 		if fact.on {
 			out = append(out, fact.name)
