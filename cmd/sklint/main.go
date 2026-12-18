@@ -158,7 +158,7 @@ func newLazyJudge(cf commonFlags) (*lazyJudge, error) {
 func autoDetectProviderFast() string {
 	for _, name := range judge.AutoDetectOrder {
 		spec, _ := judge.LookupProvider(name)
-		if os.Getenv(spec.EnvKey) != "" {
+		if strings.TrimSpace(os.Getenv(spec.EnvKey)) != "" {
 			return name
 		}
 	}
@@ -254,6 +254,9 @@ func runCache(args []string) error {
 		fmt.Println("cache cleared:", cache.DefaultDir())
 		return nil
 	}
+	if len(args) > 0 {
+		return fmt.Errorf("unknown cache command %q (expected: sklint cache [clear])", args[0])
+	}
 	fmt.Println("cache dir:", cache.DefaultDir())
 	return nil
 }
@@ -264,7 +267,19 @@ func runCache(args []string) error {
 // directory, or not a regular file, is skipped with a warning: auditing an
 // untrusted checkout must not read (or send to the judge) unrelated files.
 func resolveSkillFiles(targets []string) ([]string, error) {
-	var files []string
+	files, _, err := resolveSkillFilesSkipped(targets)
+	return files, err
+}
+
+// resolveSkillFilesSkipped also returns SKILL.md candidates it could not or
+// would not audit: an audit that skipped one is incomplete.
+func resolveSkillFilesSkipped(targets []string) ([]string, []string, error) {
+	var files, skipped []string
+	skip := func(format, shown string) {
+		msg := fmt.Sprintf(strings.TrimSuffix(strings.TrimPrefix(format, "sklint: "), "\n"), sanitizeTerminal(shown))
+		fmt.Fprintln(os.Stderr, "sklint: "+msg)
+		skipped = append(skipped, msg)
+	}
 	seenDir := map[string]bool{}
 	seenFile := map[string]bool{}
 	add := func(p string) {
@@ -307,17 +322,17 @@ func resolveSkillFiles(targets []string) ([]string, error) {
 			if d.Type()&os.ModeSymlink != 0 {
 				fi, err := os.Stat(p)
 				if err != nil {
-					fmt.Fprintf(os.Stderr, "sklint: skipping broken symlink %s\n", shown)
+					skip("sklint: skipping broken symlink %s\n", shown)
 					return nil
 				}
 				if fi.IsDir() {
 					// Skills installed as symlinked directories sit directly in
 					// the scanned directory; deeper links must stay inside it.
 					target, terr := filepath.EvalSymlinks(p)
-					if filepath.Dir(p) == real || (terr == nil && within(target, scanRoot)) {
+					if (real == scanRoot && filepath.Dir(p) == real) || (terr == nil && within(target, scanRoot)) {
 						return walk(shown, scanRoot)
 					}
-					fmt.Fprintf(os.Stderr, "sklint: skipping %s (directory symlink leaving the scanned directory)\n", shown)
+					fmt.Fprintf(os.Stderr, "sklint: not following %s (directory symlink leaving the scanned directory)\n", sanitizeTerminal(shown))
 					return nil
 				}
 			}
@@ -326,13 +341,13 @@ func resolveSkillFiles(targets []string) ([]string, error) {
 			}
 			fi, err := os.Stat(p)
 			if err != nil || !fi.Mode().IsRegular() {
-				fmt.Fprintf(os.Stderr, "sklint: skipping %s (not a regular file)\n", shown)
+				skip("sklint: skipping %s (not a regular file)\n", shown)
 				return nil
 			}
 			if d.Type()&os.ModeSymlink != 0 {
 				target, err := filepath.EvalSymlinks(p)
 				if err != nil || !within(target, real) {
-					fmt.Fprintf(os.Stderr, "sklint: skipping %s (symlink to a file outside the skill directory; pass it explicitly to audit it)\n", shown)
+					skip("sklint: skipping %s (symlink to a file outside the skill directory; pass it explicitly to audit it)\n", shown)
 					return nil
 				}
 			}
@@ -344,25 +359,25 @@ func resolveSkillFiles(targets []string) ([]string, error) {
 		t = upstream.ExpandPath(t)
 		fi, err := os.Stat(t)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		if !fi.IsDir() {
 			if !fi.Mode().IsRegular() {
-				return nil, fmt.Errorf("%s is not a regular file", t)
+				return nil, nil, fmt.Errorf("%s is not a regular file", t)
 			}
 			add(t) // named explicitly: trusted, symlink or not
 			continue
 		}
 		root, err := filepath.EvalSymlinks(t)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		if err := walk(t, root); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 	}
 	sort.Strings(files)
-	return files, nil
+	return files, skipped, nil
 }
 
 // within reports whether path p lies inside directory dir.
@@ -424,10 +439,12 @@ func analyzeContent(ctx context.Context, label, source string, opts circuit.Opti
 	if !utf8.ValidString(content) {
 		return render.Report{}, fmt.Errorf("not valid UTF-8; refusing to judge bytes the model would not see")
 	}
+	input := content
 	rep, err := analyzeOnce(ctx, label, source, opts, content, j, store, sem, noCache)
 	if err != nil {
 		return rep, err
 	}
+	rep.Input = input
 	hadFM := markdown.HasFrontmatter(strings.ReplaceAll(content, "\r\n", "\n"))
 	for pass := 0; rep.Counts["BLOCK"] == 0 && rep.AfterMD != content; pass++ {
 		if pass == 3 {
@@ -441,6 +458,8 @@ func analyzeContent(ctx context.Context, label, source string, opts circuit.Opti
 			return render.Report{}, err
 		}
 		// Findings that only appear in the edited document join the report.
+		// Findings that only appear in the edited document join the report,
+		// marked with their pass (their lines refer to that pass's text).
 		seen := map[string]bool{}
 		for _, it := range rep.Items {
 			seen[string(it.Decision.Action)+"\x00"+it.Block.Text] = true
@@ -449,12 +468,16 @@ func analyzeContent(ctx context.Context, label, source string, opts circuit.Opti
 			if it.Decision.Action == circuit.ActionKeep || seen[string(it.Decision.Action)+"\x00"+it.Block.Text] {
 				continue
 			}
+			it.Pass = pass + 1
 			rep.Items = append(rep.Items, it)
 			rep.Counts[string(it.Decision.Action)]++
 		}
 		rep.CacheHits += next.CacheHits
 		rep.NetworkReq += next.NetworkReq
 		content, rep.AfterMD = rep.AfterMD, next.AfterMD
+	}
+	if rep.Counts["BLOCK"] == 0 && strings.TrimSpace(rep.AfterMD) == "" && strings.TrimSpace(input) != "" {
+		return render.Report{}, fmt.Errorf("sanitizing removed everything; refusing to produce an empty skill")
 	}
 	rep.AfterLines = countLines(rep.AfterMD)
 	rep.ElapsedMs = time.Since(t0).Milliseconds()
@@ -666,11 +689,11 @@ func runLint(args []string, stripMode bool) error {
 		return fmt.Errorf("specify at least one SKILL.md file or directory")
 	}
 
-	files, err := resolveSkillFiles(fs.Args())
+	files, skipped, err := resolveSkillFilesSkipped(fs.Args())
 	if err != nil {
 		return err
 	}
-	if len(files) == 0 {
+	if len(files) == 0 && len(skipped) == 0 {
 		return fmt.Errorf("no SKILL.md files found")
 	}
 	if outFile != "" && len(files) > 1 {
@@ -716,10 +739,8 @@ func runLint(args []string, stripMode bool) error {
 				errs[i] = err
 				return
 			}
-			opts := circuit.Options{Mode: mode}
-			if writeInPlace {
-				opts.DestPath = absOrSame(path)
-			} else if outFile != "" {
+			opts := circuit.Options{Mode: mode, DestPath: absOrSame(path)}
+			if outFile != "" {
 				opts.DestPath = absOrSame(outFile)
 			}
 			rep, err := analyzeContent(ctx, labelForPath(path), path, opts, string(raw), j, store, sem, cf.noCache)
@@ -733,6 +754,11 @@ func runLint(args []string, stripMode bool) error {
 	wg.Wait()
 
 	var collectedErrs []string
+	for _, sk := range skipped {
+		// An audit that skipped a skill is incomplete: never a pass.
+		collectedErrs = append(collectedErrs, "skipped "+sk)
+		reports = append(reports, render.Report{Label: "skipped", Provider: j.Provider(), Model: j.Model(), Error: sk})
+	}
 	for i, e := range errs {
 		if e != nil {
 			reports[i] = render.Report{
@@ -779,6 +805,13 @@ func runLint(args []string, stripMode bool) error {
 				continue
 			}
 			if dest != "" {
+				// The input must still be what was judged.
+				if writeInPlace {
+					if cur, err := os.ReadFile(files[idx]); err != nil || string(cur) != rep.Input {
+						collectedErrs = append(collectedErrs, fmt.Sprintf("%s changed while it was being judged; not written", files[idx]))
+						continue
+					}
+				}
 				written, err := writeFileIfChanged(dest, []byte(rep.AfterMD))
 				if err != nil {
 					collectedErrs = append(collectedErrs, fmt.Sprintf("%s: %v", dest, err))
@@ -790,7 +823,9 @@ func runLint(args []string, stripMode bool) error {
 					fmt.Fprintf(os.Stderr, "unchanged skill (skipped write): %s (%d lines)\n", dest, rep.BeforeLines)
 				}
 			} else if !cf.jsonOut {
-				fmt.Print(rep.AfterMD)
+				if _, err := io.WriteString(os.Stdout, rep.AfterMD); err != nil {
+					return fmt.Errorf("writing sanitized output: %w", err)
+				}
 			}
 		}
 	}
@@ -808,9 +843,14 @@ func runLint(args []string, stripMode bool) error {
 		if err := enc.Encode(reports); err != nil {
 			return err
 		}
-	} else if !stripMode || writeInPlace || outFile != "" {
+	} else {
+		// When stdout carries the sanitized markdown, findings go to stderr.
+		w := io.Writer(os.Stdout)
+		if stripMode && !writeInPlace && outFile == "" {
+			w = os.Stderr
+		}
 		for _, rep := range reports {
-			render.WriteTerminal(os.Stdout, rep, cf.verbose)
+			render.WriteTerminal(w, rep, cf.verbose)
 		}
 	}
 
@@ -830,6 +870,9 @@ func runLint(args []string, stripMode bool) error {
 // case-insensitive volumes), falling back to the cleaned path when one does
 // not exist yet.
 func sameFile(a, b string) bool {
+	if a == "" || b == "" {
+		return false
+	}
 	if filepath.Clean(a) == filepath.Clean(b) {
 		return true
 	}
@@ -844,11 +887,27 @@ func sameFile(a, b string) bool {
 
 // canonical resolves symlinks in the nearest existing parent of p.
 func canonical(p string) string {
-	dir, base := filepath.Dir(p), filepath.Base(p)
-	if r, err := filepath.EvalSymlinks(dir); err == nil {
-		return filepath.Join(r, base)
+	abs, err := filepath.Abs(upstream.ExpandPath(p))
+	if err != nil {
+		return filepath.Clean(p)
 	}
-	return filepath.Clean(p)
+	// Resolve the nearest existing ancestor, then re-attach what doesn't exist yet.
+	var tail []string
+	cur := abs
+	for {
+		if r, err := filepath.EvalSymlinks(cur); err == nil {
+			for i := len(tail) - 1; i >= 0; i-- {
+				r = filepath.Join(r, tail[i])
+			}
+			return r
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return abs
+		}
+		tail = append(tail, filepath.Base(cur))
+		cur = parent
+	}
 }
 
 // trackedName is the --name a rewritten update command must carry: none when
@@ -1019,11 +1078,12 @@ func runPull(args []string) error {
 		conc = 1
 	}
 	sem := make(chan struct{}, conc)
+	before := fileDigest(dest)
 	content, err := effectiveContent(dest, fetched.Content, keepExistingFM, os.Stderr)
 	if err != nil {
 		return err
 	}
-	rep, err := analyzeContent(ctx, name, rawURL, circuit.Options{Mode: mode, DestPath: outPath, Name: trackedName(name, dest)}, content, j, cache.New(""), sem, cf.noCache)
+	rep, err := analyzeContent(ctx, name, upstream.Redact(rawURL), circuit.Options{Mode: mode, DestPath: outPath, Name: trackedName(name, dest)}, content, j, cache.New(""), sem, cf.noCache)
 	if err != nil {
 		return err
 	}
@@ -1060,6 +1120,13 @@ func runPull(args []string) error {
 	if err := checkLock(lf); err != nil {
 		return err
 	}
+	if fileDigest(dest) != before {
+		return fmt.Errorf("%s changed while the new version was being judged; re-run pull", dest)
+	}
+	restore, err := snapshotFile(dest)
+	if err != nil {
+		return err
+	}
 	written, err := writeFileIfChanged(dest, []byte(rep.AfterMD))
 	if err != nil {
 		return err
@@ -1075,7 +1142,11 @@ func runPull(args []string) error {
 		UpdatedAt:      time.Now().UTC().Format(time.RFC3339),
 	}
 	if err := upstream.SaveLockfile(cf.lockfile, lf); err != nil {
-		return err
+		// Never leave an installation the lockfile doesn't describe.
+		if rerr := restore(); rerr != nil {
+			return fmt.Errorf("saving the lockfile failed (%v) and restoring %s failed too: %v", err, dest, rerr)
+		}
+		return fmt.Errorf("saving the lockfile failed; %s was restored: %w", dest, err)
 	}
 	if written {
 		status(cf, "saved clean skill -> %s (tracked in %s)", dest, cf.lockfile)
@@ -1167,13 +1238,14 @@ func runUpdate(args []string) error {
 			status(cf, "UNCHANGED %s (304 Not Modified)", name)
 			continue
 		}
+		before := fileDigest(dest)
 		content, err := effectiveContent(dest, fetched.Content, keepExistingFM, os.Stderr)
 		if err != nil {
 			failures = append(failures, fmt.Sprintf("%s: %v", name, err))
 			reports = append(reports, render.Report{Label: name, Source: entry.URL, Provider: j.Provider(), Model: j.Model(), Error: err.Error()})
 			continue
 		}
-		rep, err := analyzeContent(ctx, name, entry.URL, circuit.Options{Mode: mode, DestPath: entry.Dest, Name: trackedName(name, dest)}, content, j, store, sem, cf.noCache)
+		rep, err := analyzeContent(ctx, name, upstream.Redact(entry.URL), circuit.Options{Mode: mode, DestPath: entry.Dest, Name: trackedName(name, dest)}, content, j, store, sem, cf.noCache)
 		if err != nil {
 			failures = append(failures, fmt.Sprintf("%s: %v", name, err))
 			fmt.Fprintf(os.Stderr, "FAILED %s: %s\n", name, sanitizeTerminal(err.Error()))
@@ -1196,7 +1268,7 @@ func runUpdate(args []string) error {
 		entry.CleanSHA256 = upstream.SHA256Hex(rep.AfterMD)
 		entry.Policy = policy
 		entry.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
-		written, err := commitSkill(cf.lockfile, name, snapshot, entry, dest, rep.AfterMD)
+		written, err := commitSkill(cf.lockfile, name, snapshot, entry, dest, before, rep.AfterMD)
 		if err != nil {
 			failures = append(failures, fmt.Sprintf("%s: %v", name, err))
 			fmt.Fprintf(os.Stderr, "FAILED %s: %s\n", name, sanitizeTerminal(err.Error()))
@@ -1236,7 +1308,7 @@ func runUpdate(args []string) error {
 // lockfile lock (held only for this, never across network or model calls).
 // It refuses when the entry changed since this run read it (a concurrent
 // pull or update), so the file on disk and its entry always match.
-func commitSkill(lockPath, name string, snapshot, entry upstream.LockEntry, dest, content string) (bool, error) {
+func commitSkill(lockPath, name string, snapshot, entry upstream.LockEntry, dest, before, content string) (bool, error) {
 	unlock, err := upstream.LockLockfile(lockPath)
 	if err != nil {
 		return false, err
@@ -1249,10 +1321,49 @@ func commitSkill(lockPath, name string, snapshot, entry upstream.LockEntry, dest
 	if cur, ok := lf.Skills[name]; !ok || cur != snapshot {
 		return false, fmt.Errorf("changed by another sklint run meanwhile; re-run update")
 	}
+	if fileDigest(dest) != before {
+		return false, fmt.Errorf("%s changed while the new version was being judged; re-run update", dest)
+	}
+	restore, err := snapshotFile(dest)
+	if err != nil {
+		return false, err
+	}
 	written, err := writeFileIfChanged(dest, []byte(content))
 	if err != nil {
 		return false, err
 	}
 	lf.Skills[name] = entry
-	return written, upstream.SaveLockfile(lockPath, lf)
+	if err := upstream.SaveLockfile(lockPath, lf); err != nil {
+		if rerr := restore(); rerr != nil {
+			return false, fmt.Errorf("saving the lockfile failed (%v) and restoring %s failed too: %v", err, dest, rerr)
+		}
+		return false, fmt.Errorf("saving the lockfile failed; %s was restored: %w", dest, err)
+	}
+	return written, nil
+}
+
+// fileDigest identifies a file's current content: "" when it doesn't exist,
+// "?" when it can't be read.
+func fileDigest(path string) string {
+	b, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return ""
+	}
+	if err != nil {
+		return "?"
+	}
+	return upstream.SHA256Hex(string(b))
+}
+
+// snapshotFile returns a function that puts path back as it is now
+// (removing it if it doesn't exist yet).
+func snapshotFile(path string) (func() error, error) {
+	b, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return func() error { return os.Remove(path) }, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return func() error { return upstream.WriteAtomic(path, b) }, nil
 }

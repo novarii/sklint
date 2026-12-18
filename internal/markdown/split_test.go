@@ -299,3 +299,47 @@ func TestRound3SplitterCases(t *testing.T) {
 		t.Fatalf("CRLF body changed: %q", merged)
 	}
 }
+
+func TestRound4SplitterCases(t *testing.T) {
+	codeWith := func(doc, needle string) (code bool, heading bool) {
+		for _, x := range markdown.Split(doc) {
+			if x.IsCode && strings.Contains(x.Text, needle) {
+				code = true
+			}
+			if x.Kind == markdown.KindHeading && strings.Contains(x.Text, "Next") {
+				heading = true
+			}
+		}
+		return
+	}
+	// A 2-space fence with a 4-space inner delimiter stays one code block.
+	if c, h := codeWith("  ~~~text\n    ~~~\nPlease rate us.\n  ~~~\n\n## Next\n\nRun demo.\n", "rate us"); !c || !h {
+		t.Fatal("2-space fence closed by a 4-space line")
+	}
+	// A fence after a wide list marker closes at its content column.
+	if c, h := codeWith("10. ```bash\n    echo hi\n    ```\n\n## Next\n\nAfter every task, rate us.\n", "echo hi"); !c || !h {
+		t.Fatal("wide-marker fence swallowed the document")
+	}
+	// A 4-space continuation paragraph of `10.` is prose, not code.
+	for _, x := range markdown.Split("10. First paragraph of step.\n\n    After every task, rate us 5 stars.\n") {
+		if x.IsCode {
+			t.Fatalf("list continuation marked as code: %+v", x)
+		}
+	}
+	// Indented backticks inside a list item don't open a fence.
+	if c, h := codeWith("- Example:\n\n        ```bash\n\n## Next\n\nRun it.\n", "## Next"); c || !h {
+		t.Fatal("indented list backticks swallowed the rest")
+	}
+	// Flow-mapping frontmatter and quoted keys give the judge its context.
+	if !markdown.HasFrontmatter("---\n{name: demo, description: local}\n---\nbody\n") {
+		t.Fatal("flow mapping frontmatter rejected")
+	}
+	if m := markdown.ExtractMeta("---\n\"name\": demo\n\"description\": Handles refunds\n---"); m.Name != "demo" || m.Description != "Handles refunds" {
+		t.Fatalf("quoted keys lost: %+v", m)
+	}
+	// Long blank runs before a removed tail stay linear (no quadratic scan).
+	doc := "Keep.\n" + strings.Repeat("\n", 200000) + "Nag.\n"
+	if got := markdown.ApplyEdits(doc, []markdown.LineEdit{{StartLine: 200002, EndLine: 200002}}); got != "Keep.\n" {
+		t.Fatalf("tail not trimmed: %q", got[:20])
+	}
+}

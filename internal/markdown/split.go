@@ -75,7 +75,7 @@ func ExtractMeta(frontmatter string) SkillMeta {
 		if colon <= 0 {
 			continue
 		}
-		key := strings.TrimSpace(line[:colon])
+		key := unquoteYAML(strings.TrimSpace(line[:colon]))
 		if key != "name" && key != "description" {
 			continue
 		}
@@ -126,10 +126,10 @@ func ExtractMeta(frontmatter string) SkillMeta {
 }
 
 var (
-	skillKeyRe = regexp.MustCompile(`^["']?(?:name|description)["']?\s*:`)
+	skillKeyRe = regexp.MustCompile(`^(?:\{.*)?["']?(?:name|description)["']?\s*:`)
 	// yamlTopRe: what may start an unindented line inside YAML frontmatter
 	// (keys, quoted keys, sequence items, comments, flow closers).
-	yamlTopRe = regexp.MustCompile(`^(?:["']?[A-Za-z0-9_$][^:]*["']?\s*:(?:\s|$)|- |-$|#|[\]}])`)
+	yamlTopRe = regexp.MustCompile(`^(?:["']?[A-Za-z0-9_$][^:]*["']?\s*:(?:\s|$)|- |-$|#|[\]}{\[])`)
 )
 
 // frontmatterEnd returns the index of the line closing a leading YAML
@@ -306,11 +306,14 @@ func Split(content string) []Block {
 	bufStart := i + 1
 	inFence := false
 	isCode := false
-	fenceIndent := 0
+	fenceBase := 0 // column the fence's container content starts at
 	var fenceChar byte
 	fenceLen := 0
 	inListItem := false
+	listCol := -1 // content column of the open list item, across blank lines
 	prevBlank := true
+
+	indentOf := func(l string) int { return len(l) - len(strings.TrimLeft(l, " ")) }
 
 	flush := func(endLine int) {
 		inListItem = false
@@ -339,10 +342,13 @@ func Split(content string) []Block {
 	for i < n {
 		line := lines[i]
 		stripped := strings.TrimSpace(line)
+		ind := indentOf(line)
 
 		if inFence {
 			buf = append(buf, line)
-			if ch, flen, info, ok := parseFenceIndent(line, fenceIndent+3); ok && ch == fenceChar && flen >= fenceLen && info == "" {
+			// CommonMark: a closing fence sits at most 3 spaces past its
+			// container's content column (never past the opener's indent).
+			if ch, flen, info, ok := parseFenceIndent(line, fenceBase+3); ok && ind >= fenceBase && ch == fenceChar && flen >= fenceLen && info == "" {
 				inFence = false
 				fenceChar = 0
 				fenceLen = 0
@@ -353,24 +359,31 @@ func Split(content string) []Block {
 			continue
 		}
 
-		// A fence opens at up to 3 spaces, deeper inside a list item, or right
-		// after a list marker (`- ```text`).
-		maxIndent := 3
-		if inListItem {
-			maxIndent = 1 << 30
+		// The list item a line belongs to: it stays open across blank lines
+		// while lines are indented to its content column.
+		if stripped != "" && listCol >= 0 && ind < listCol && !listItemRe.MatchString(line) {
+			listCol = -1
 		}
-		fenceLine := line
+		base := 0
+		if listCol >= 0 && ind >= listCol {
+			base = listCol
+		}
+
+		// A fence opens at 0-3 spaces past its container's content column, or
+		// right after a list marker (`- ```text`).
+		fenceLine, fenceAt := line, base
 		if m := listItemRe.FindString(line); m != "" {
 			if _, _, _, ok := parseFence(line[len(m):]); ok {
-				fenceLine = line[len(m):]
+				fenceLine, fenceAt = strings.Repeat(" ", len(m))+line[len(m):], len(m)
 			}
 		}
-		if ch, flen, _, isFence := parseFenceIndent(fenceLine, maxIndent); isFence {
-			// A fence is always its own block: prose before it (a list item's
-			// text included) stays prose, and the code stays code.
+		if ch, flen, _, isFence := parseFenceIndent(fenceLine, fenceAt+3); isFence && indentOf(fenceLine) >= fenceAt {
 			flush(i)
 			bufStart = i + 1
-			fenceIndent = len(line) - len(strings.TrimLeft(line, " "))
+			if fenceLine != line {
+				listCol = fenceAt
+			}
+			fenceBase = fenceAt
 			buf = append(buf, line)
 			inFence = true
 			isCode = true
@@ -380,11 +393,13 @@ func Split(content string) []Block {
 			continue
 		}
 
-		// Indented code: 4+ spaces after a blank line, outside a list item.
-		if prevBlank && !inListItem && len(buf) == 0 && stripped != "" && (strings.HasPrefix(line, "    ") || strings.HasPrefix(line, "\t")) {
+		// Indented code: 4+ spaces past the container's content column, after
+		// a blank line.
+		codeAt := base + 4
+		if prevBlank && len(buf) == 0 && stripped != "" && (ind >= codeAt || (base == 0 && strings.HasPrefix(line, "\t"))) {
 			bufStart = i + 1
 			isCode = true
-			for i < n && (strings.TrimSpace(lines[i]) == "" || strings.HasPrefix(lines[i], "    ") || strings.HasPrefix(lines[i], "\t")) {
+			for i < n && (strings.TrimSpace(lines[i]) == "" || indentOf(lines[i]) >= codeAt || (base == 0 && strings.HasPrefix(lines[i], "\t"))) {
 				buf = append(buf, lines[i])
 				i++
 			}
@@ -400,6 +415,7 @@ func Split(content string) []Block {
 
 		if headingRe.MatchString(line) {
 			flush(i)
+			listCol = -1
 			heading = truncateRunes(stripped, maxContextRunes)
 			blocks = append(blocks, Block{
 				Index:            len(blocks),
@@ -424,11 +440,12 @@ func Split(content string) []Block {
 		}
 		prevBlank = false
 
-		if listItemRe.MatchString(line) {
+		if m := listItemRe.FindString(line); m != "" {
 			flush(i)
 			bufStart = i + 1
 			buf = append(buf, line)
 			inListItem = true
+			listCol = len(m)
 			i++
 			continue
 		}
@@ -503,6 +520,13 @@ func ApplyEdits(content string, edits []LineEdit) string {
 		seam = false
 	}
 	endSeam := seam
+	lastText := -1
+	for i := len(kept) - 1; i >= 0; i-- {
+		if !blank(kept[i].line) {
+			lastText = i
+			break
+		}
+	}
 	var res []string
 	for i, k := range kept {
 		if blank(k.line) {
@@ -514,17 +538,8 @@ func ApplyEdits(content string, edits []LineEdit) string {
 			if seamHere && (prevBlank || len(res) == 0) {
 				continue
 			}
-			if endSeam {
-				rest := true
-				for _, r := range kept[i:] {
-					if !blank(r.line) {
-						rest = false
-						break
-					}
-				}
-				if rest {
-					break
-				}
+			if endSeam && i > lastText {
+				break
 			}
 		}
 		res = append(res, k.line)

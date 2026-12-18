@@ -25,6 +25,7 @@ type Report struct {
 	Items       []circuit.ItemResult `json:"items"`
 	Error       string               `json:"error,omitempty"`
 	AfterMD     string               `json:"-"`
+	Input       string               `json:"-"`
 }
 
 // safe makes untrusted text printable: control characters (escape
@@ -42,6 +43,7 @@ func safe(s string) string {
 		case r < 0x20 || r == 0x7F || (r >= 0x80 && r <= 0x9F) || unicode.Is(unicode.Bidi_Control, r) ||
 			(r >= 0x200B && r <= 0x200F) || (r >= 0x2060 && r <= 0x206F) || r == 0xFEFF ||
 			r == 0x034F || r == 0x115F || r == 0x1160 || r == 0x3164 || r == 0x0085 || r == 0x2028 || r == 0x2029 ||
+			r == 0x00AD || r == 0x180E || r == 0xFFA0 || (r >= 0xFE00 && r <= 0xFE0E) ||
 			(r >= 0xE0000 && r <= 0xE007F) || (r >= 0xE0100 && r <= 0xE01EF):
 			fmt.Fprintf(&b, "<U+%04X>", r)
 		default:
@@ -75,7 +77,11 @@ func WriteTerminal(w io.Writer, rep Report, verbose bool) {
 		if r := []rune(preview); len(r) > 125 {
 			preview = string(r[:125]) + "..."
 		}
-		fmt.Fprintf(w, "  [%-7s] L%d-%d (%s) <- %s\n", act, it.Block.StartLine, it.Block.EndLine, safe(it.Block.Heading), it.Decision.Rule)
+		pass := ""
+		if it.Pass > 0 {
+			pass = fmt.Sprintf(" [after pass %d]", it.Pass)
+		}
+		fmt.Fprintf(w, "  [%-7s] L%d-%d%s (%s) <- %s\n", act, it.Block.StartLine, it.Block.EndLine, pass, safe(it.Block.Heading), it.Decision.Rule)
 		if it.Decision.Note != "" {
 			fmt.Fprintf(w, "    note: %s\n", it.Decision.Note)
 		}

@@ -3,6 +3,8 @@
 package upstream
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"fmt"
 	"os"
 	"time"
@@ -15,8 +17,17 @@ func lockFile(lock string, wait time.Duration) (func(), error) {
 	for {
 		f, err := os.OpenFile(lock, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
 		if err == nil {
+			var tok [8]byte
+			_, _ = rand.Read(tok[:])
+			me := hex.EncodeToString(tok[:])
+			_, _ = f.WriteString(me)
 			f.Close()
-			return func() { os.Remove(lock) }, nil
+			return func() {
+				// Only our own lock: one taken over meanwhile is someone else's.
+				if b, err := os.ReadFile(lock); err == nil && string(b) == me {
+					os.Remove(lock)
+				}
+			}, nil
 		}
 		if !os.IsExist(err) {
 			return nil, err

@@ -23,6 +23,9 @@ func lockFile(lock string, wait time.Duration) (func(), error) {
 				f.Close()
 			}, nil
 		}
+		if err == syscall.EINTR {
+			continue
+		}
 		if err != syscall.EWOULDBLOCK {
 			f.Close()
 			return nil, err

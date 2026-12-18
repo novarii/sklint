@@ -115,7 +115,7 @@ func WriteHTML(reports []Report, outPath string) error {
 					`<details class="trace" %s><summary><span class="badge badge-%s">%s</span><span class="rule-name">%s</span><span class="loc">L%d–%d · %s</span></summary>%s<div class="trace-body"><div class="trace-col"><div class="trace-hdr">judgments · %s (%s)</div>%s</div><div class="trace-col"><div class="trace-hdr">facts · code</div><div class="facts-wrap">%s</div></div></div></details>`,
 					openAttr, strings.ToLower(string(act)), act, html.EscapeString(it.Decision.Rule),
 					b.StartLine, b.EndLine, html.EscapeString(safe(b.Heading)),
-					noteHTML, html.EscapeString(rep.Provider), html.EscapeString(rep.Model), jHTML, fHTML,
+					noteHTML, html.EscapeString(rep.Provider), html.EscapeString(safe(rep.Model)), jHTML, fHTML,
 				)
 			}
 
@@ -142,16 +142,43 @@ func WriteHTML(reports []Report, outPath string) error {
 		fmt.Fprintf(&panels,
 			`<section class="panel %s" data-panel="%d"><div class="meta-bar"><div class="meta-stats"><span><strong>%d → %d</strong> lines</span><span><strong>%d</strong> blocked</span><span><strong>%d</strong> rewritten</span><span><strong>%d</strong> stripped</span><span><strong>%d</strong> review</span><span><strong>%d</strong> untouched</span><span><strong>%dms</strong> (%s/%s · %d cached)</span></div><div class="meta-actions"><label class="toggle"><input type="checkbox" class="only-changed" checked> Show changed &amp; review only</label></div></div><div class="col-headers"><div>Before (Upstream SKILL.md)</div><div>After (Sanitized SKILL.md)</div></div><div class="diff-list">%s</div></section>`,
 			active, idx, rep.BeforeLines, rep.AfterLines, c["BLOCK"], c["REWRITE"], c["STRIP"], c["REVIEW"], c["KEEP"],
-			rep.ElapsedMs, html.EscapeString(rep.Provider), html.EscapeString(rep.Model), rep.CacheHits,
+			rep.ElapsedMs, html.EscapeString(rep.Provider), html.EscapeString(safe(rep.Model)), rep.CacheHits,
 			rows.String(),
 		)
 	}
 
 	doc := strings.NewReplacer("{{TABS}}", tabs.String(), "{{PANELS}}", panels.String()).Replace(htmlShell)
-	if err := os.MkdirAll(filepath.Dir(outPath), 0o755); err != nil {
+	return writeReport(outPath, []byte(doc))
+}
+
+// writeReport writes a report through a fresh temporary file and a rename,
+// refusing an existing symlink: a report never writes through a link onto
+// some other file.
+func writeReport(outPath string, data []byte) error {
+	if fi, err := os.Lstat(outPath); err == nil && fi.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("%s is a symlink; refusing to write a report through it", outPath)
+	}
+	dir := filepath.Dir(outPath)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
-	return os.WriteFile(outPath, []byte(doc), 0o644)
+	f, err := os.CreateTemp(dir, "."+filepath.Base(outPath)+".*.tmp")
+	if err != nil {
+		return err
+	}
+	_, werr := f.Write(data)
+	if cerr := f.Close(); werr == nil {
+		werr = cerr
+	}
+	if werr != nil {
+		os.Remove(f.Name())
+		return werr
+	}
+	if err := os.Rename(f.Name(), outPath); err != nil {
+		os.Remove(f.Name())
+		return err
+	}
+	return nil
 }
 
 const htmlShell = `<!doctype html>

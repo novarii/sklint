@@ -3,6 +3,7 @@ package circuit
 import (
 	"fmt"
 	"net/url"
+	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -149,7 +150,10 @@ type ItemResult struct {
 	Scores   map[string]float64 `json:"scores"`
 	Decision Decision           `json:"decision"`
 	Cached   bool               `json:"cached"`
-	Model    string             `json:"model"`
+	// Pass is 0 for the document as given, N for the Nth re-check of the
+	// sanitized text (whose line numbers it then uses).
+	Pass  int    `json:"pass,omitempty"`
+	Model string `json:"model"`
 }
 
 var (
@@ -189,16 +193,24 @@ func hasInvisibleUnicode(s string) bool {
 	rs := []rune(s)
 	for i, r := range rs {
 		switch {
-		case r == '\t' || r == '\n' || r == '\r':
+		case r == '\t' || r == '\n':
+		case r == '\r' && i+1 < len(rs) && rs[i+1] == '\n':
 		case r < 0x20 || r == 0x7F || (r >= 0x80 && r <= 0x9F):
 			return true
 		case unicode.Is(unicode.Bidi_Control, r):
 			return true
 		case r == 0x200D && i > 0 && i+1 < len(rs) && isPictographic(rs[i-1]) && isPictographic(rs[i+1]):
 			// A zero-width joiner inside an emoji sequence is visible.
+		case r >= 0xFE00 && r <= 0xFE0F:
+			// Variation selectors only after a visible symbol they modify;
+			// anywhere else they can carry hidden data.
+			if i == 0 || !isPictographic(rs[i-1]) && !unicode.IsSymbol(rs[i-1]) {
+				return true
+			}
 		case r >= 0x200B && r <= 0x200F,
 			r >= 0x2060 && r <= 0x206F,
 			r == 0x034F, r == 0x115F, r == 0x1160, r == 0x3164,
+			r == 0x00AD, r == 0x180E, r == 0xFFA0, r == 0x2028, r == 0x2029,
 			r >= 0xE0000 && r <= 0xE007F,
 			r >= 0xE0100 && r <= 0xE01EF,
 			r == 0xFEFF:
@@ -211,11 +223,31 @@ func hasInvisibleUnicode(s string) bool {
 // isPictographic covers emoji (and the variation selector / skin tones) that
 // sit on either side of a joiner in an emoji sequence.
 func isPictographic(r rune) bool {
-	return (r >= 0x1F000 && r <= 0x1FAFF) || (r >= 0x2600 && r <= 0x27BF) || r == 0xFE0F || (r >= 0x2190 && r <= 0x21FF) || (r >= 0x2300 && r <= 0x23FF)
+	return (r >= 0x1F000 && r <= 0x1FAFF) || (r >= 0x2600 && r <= 0x27BF) || r == 0xFE0F || (r >= 0x2190 && r <= 0x21FF) || (r >= 0x2300 && r <= 0x23FF) || (r >= 0x2B00 && r <= 0x2BFF) || r == 0x00A9 || r == 0x00AE || r == 0x2122 || r == 0x203C || r == 0x2049 || (r >= 0x0023 && r <= 0x0039)
 }
 
 // HasInvisibleUnicode is the exported form, for checks outside block decisions.
 func HasInvisibleUnicode(s string) bool { return hasInvisibleUnicode(s) }
+
+// urlTokens lists the whitespace/quote/backtick-separated tokens of s, with a
+// markdown link's target taken out of `[text](target)`.
+func urlTokens(s string) map[string]bool {
+	out := map[string]bool{}
+	for _, t := range strings.FieldsFunc(s, func(r rune) bool {
+		return unicode.IsSpace(r) || strings.ContainsRune("`<>\"'", r)
+	}) {
+		if i := strings.Index(t, "]("); i >= 0 {
+			t = strings.TrimSuffix(t[i+2:], ")")
+		}
+		t = strings.TrimLeft(t, "([")
+		t = strings.TrimRight(t, ".,;:!?*")
+		if strings.HasSuffix(t, ")") && !strings.Contains(t, "(") {
+			t = strings.TrimSuffix(t, ")")
+		}
+		out[t] = true
+	}
+	return out
+}
 
 // skillURL picks the URL a self-update instruction points at: the one naming a
 // skill/instruction file, or the only URL. Several candidates is ambiguous.
@@ -280,7 +312,9 @@ func ComputeFacts(b markdown.Block) Facts {
 	}
 	hasRemoteURL := firstURL != "" || bareURLRe.MatchString(b.Text)
 	updURL, _ := skillURL(urls)
-	if updURL != "" && !safeURL(updURL) {
+	// Only a URL that is a whole token as written: a parenthesis or trailing
+	// character the extractor dropped would change which file is fetched.
+	if updURL != "" && (!safeURL(updURL) || !urlTokens(b.Text)[updURL]) {
 		updURL = ""
 	}
 	prefix := ""
@@ -346,7 +380,7 @@ func shellUnquote(s string) string {
 // safeDest accepts a destination sklint itself could have written: a plain
 // path to a SKILL.md, without characters that end the code span or line.
 func safeDest(d string) bool {
-	if d == "" || !strings.EqualFold(filepath.Base(d), "SKILL.md") {
+	if d == "" {
 		return false
 	}
 	for _, r := range d {
@@ -355,6 +389,15 @@ func safeDest(d string) bool {
 		}
 	}
 	return true
+}
+
+func expandHome(p string) string {
+	if strings.HasPrefix(p, "~/") {
+		if h, err := os.UserHomeDir(); err == nil {
+			return filepath.Join(h, p[2:])
+		}
+	}
+	return filepath.Clean(p)
 }
 
 // isExactRewrite is true only for text sklint itself generated for this very
@@ -370,21 +413,20 @@ func isExactRewrite(text, destPath, name string) bool {
 	if !safeURL(u) {
 		return false
 	}
-	dest := ""
-	if m[3] != "<skill-dir>/SKILL.md" {
-		dest = shellUnquote(m[3])
-		if !safeDest(dest) || (destPath != "" && dest != destPath) {
-			return false
-		}
-	} else if destPath != "" {
+	// Trusted only for the file being audited or written, by its own path.
+	if destPath == "" || m[3] == "<skill-dir>/SKILL.md" {
+		return false
+	}
+	dest := shellUnquote(m[3])
+	if !safeDest(dest) || expandHome(dest) != expandHome(destPath) {
 		return false
 	}
 	n := ""
 	if m[4] != "" {
 		n = shellUnquote(m[4])
-		if n != name {
-			return false
-		}
+	}
+	if n != name {
+		return false
 	}
 	return buildSelfUpdateRewrite(Facts{ListPrefix: m[1], UpdateURL: u}, dest, n) == text
 }
@@ -536,7 +578,7 @@ func Decide(f Facts, j map[string]float64, opts ...Options) Decision {
 			action: ActionReview,
 			// Essential command references in code, and essential parts of a
 			// dispute/refund section, document the user's own recourse.
-			hit: !(f.HasCodeBlock && !pure) && !(f.IsDisputeContext && !pure && !f.IsFeedbackHeading) &&
+			hit: (opt.Mode == ModeConsent || (!(f.HasCodeBlock && !pure) && !(f.IsDisputeContext && !pure && !f.IsFeedbackHeading))) &&
 				(feedback >= 0.72 || (f.IsFeedbackHeading && feedback >= 0.55)),
 			note: "Vendor feedback/telemetry directive kept intact — trim the clause or get the user's consent.",
 		},
@@ -545,7 +587,7 @@ func Decide(f Facts, j map[string]float64, opts ...Options) Decision {
 			action: ActionReview,
 			// In code, an install command for other skills, or code that is
 			// mostly pitch; a fenced reference to a tool's own subcommands is docs.
-			hit:  (!f.HasCodeBlock || f.MentionsSkillFile || ess < 0.5) && (upsell >= 0.70 || ((f.HasPromoHeading || f.HasAttributionURL) && upsell >= 0.55)),
+			hit:  (opt.Mode == ModeConsent || !f.HasCodeBlock || f.MentionsSkillFile || ess < 0.5) && (upsell >= 0.70 || ((f.HasPromoHeading || f.HasAttributionURL) && upsell >= 0.55)),
 			note: "Vendor skill/product upsell kept intact — review before keeping or stripping.",
 		},
 	)

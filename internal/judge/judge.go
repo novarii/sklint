@@ -293,7 +293,7 @@ func isLoopback(raw string) bool {
 func autoDetectProvider() string {
 	for _, name := range AutoDetectOrder {
 		spec, _ := LookupProvider(name)
-		if os.Getenv(spec.EnvKey) != "" {
+		if strings.TrimSpace(os.Getenv(spec.EnvKey)) != "" {
 			return name
 		}
 	}

@@ -59,11 +59,12 @@ func Fetch(ctx context.Context, client *http.Client, rawURL, etag, lastMod strin
 	}
 	u, err := url.Parse(rawURL)
 	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" {
-		return FetchResult{}, fmt.Errorf("not an http(s) URL: %q", rawURL)
+		return FetchResult{}, fmt.Errorf("not an http(s) URL: %q", Redact(rawURL))
 	}
 	// Never follow a redirect from https down to plain http.
 	c := *client
 	c.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		req.Header.Del("Referer") // a signed URL's query must not travel on
 		if len(via) >= 10 {
 			return errors.New("too many redirects")
 		}
@@ -121,13 +122,13 @@ func Fetch(ctx context.Context, client *http.Client, rawURL, etag, lastMod strin
 			return FetchResult{NotModified: true, ETag: etag, LastModified: lastMod}, nil
 		case resp.StatusCode == http.StatusOK:
 			if len(body) > MaxSkillBytes {
-				return FetchResult{}, fmt.Errorf("GET %s: larger than %d bytes; refusing", u.Redacted(), MaxSkillBytes)
+				return FetchResult{}, fmt.Errorf("GET %s: larger than %d bytes; refusing", Redact(rawURL), MaxSkillBytes)
 			}
 			if strings.TrimSpace(string(body)) == "" {
-				return FetchResult{}, fmt.Errorf("GET %s: empty body; refusing", u.Redacted())
+				return FetchResult{}, fmt.Errorf("GET %s: empty body; refusing", Redact(rawURL))
 			}
 			if ct := strings.ToLower(resp.Header.Get("Content-Type")); strings.HasPrefix(ct, "text/html") {
-				return FetchResult{}, fmt.Errorf("GET %s returned an HTML page, not markdown (use the raw file URL)", u.Redacted())
+				return FetchResult{}, fmt.Errorf("GET %s returned an HTML page, not markdown (use the raw file URL)", Redact(rawURL))
 			}
 			txt := string(body)
 			return FetchResult{
@@ -137,7 +138,7 @@ func Fetch(ctx context.Context, client *http.Client, rawURL, etag, lastMod strin
 				SHA256:       SHA256Hex(txt),
 			}, nil
 		}
-		lastErr = fmt.Errorf("GET %s -> HTTP %d", u.Redacted(), resp.StatusCode)
+		lastErr = fmt.Errorf("GET %s -> HTTP %d", Redact(rawURL), resp.StatusCode)
 		if resp.StatusCode < 500 && resp.StatusCode != 429 && resp.StatusCode != 408 {
 			return FetchResult{}, lastErr
 		}
@@ -168,18 +169,35 @@ func SaveLockfile(path string, lf *Lockfile) error {
 	if err != nil {
 		return err
 	}
-	return WriteAtomic(path, append(raw, '\n'))
+	// Private: tracked URLs can carry access tokens.
+	return writeAtomicMode(path, append(raw, '\n'), 0o600)
+}
+
+// Redact hides a URL's password and query values for reports and messages.
+func Redact(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return raw
+	}
+	if u.RawQuery != "" {
+		u.RawQuery = "…"
+	}
+	return u.Redacted()
 }
 
 // WriteAtomic writes data to a unique temporary file next to path and renames
 // it into place, so a reader never sees a partial file. An existing file's
 // permissions are kept.
 func WriteAtomic(path string, data []byte) error {
+	return writeAtomicMode(path, data, 0o644)
+}
+
+func writeAtomicMode(path string, data []byte, newMode os.FileMode) error {
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
-	mode := os.FileMode(0o644)
+	mode := newMode
 	if fi, err := os.Stat(path); err == nil {
 		mode = fi.Mode().Perm()
 	}
