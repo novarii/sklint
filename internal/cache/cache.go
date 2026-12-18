@@ -63,8 +63,22 @@ var sanitize = strings.NewReplacer("/", "_", "\\", "_", ":", "_", " ", "_").Repl
 
 func Key(provider, model string, b markdown.Block) string {
 	h := sha256.New()
-	parts := []string{FormatVersion + circuit.QuestionsVersion, provider, model, b.SkillName, b.SkillDescription, b.Heading, string(b.Kind), b.Text}
-	h.Write([]byte(strings.Join(parts, "\x00")))
+	// Fields are streamed into the hash, NUL-separated, in this fixed order.
+	for i, field := range [...]string{
+		FormatVersion + circuit.QuestionsVersion,
+		provider,
+		model,
+		b.SkillName,
+		b.SkillDescription,
+		b.Heading,
+		string(b.Kind),
+		b.Text,
+	} {
+		if i > 0 {
+			h.Write([]byte{0})
+		}
+		h.Write([]byte(field))
+	}
 	return hex.EncodeToString(h.Sum(nil))
 }
 

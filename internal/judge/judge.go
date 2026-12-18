@@ -258,7 +258,14 @@ func New(cfg Config) (Judge, error) {
 	if cfg.MaxRetries < 0 {
 		cfg.MaxRetries = 0
 	}
-	b := driver{provider: spec.Name, endpoint: baseURL, model: model, apiKey: apiKey, client: NewHTTPClient(cfg.Timeout), maxRetries: cfg.MaxRetries}
+	b := driver{
+		provider:   spec.Name,
+		endpoint:   baseURL,
+		model:      model,
+		apiKey:     apiKey,
+		client:     NewHTTPClient(cfg.Timeout),
+		maxRetries: cfg.MaxRetries,
+	}
 	switch spec.Driver {
 	case "systemone":
 		return &SystemOneJudge{b}, nil
@@ -294,19 +301,20 @@ func (d *driver) bearer() map[string]string {
 	return map[string]string{"Authorization": "Bearer " + d.apiKey}
 }
 
-// post sends req as JSON with retries and decodes the reply into resp;
-// what names the driver in errors.
-func (d *driver) post(ctx context.Context, what string, headers map[string]string, req, resp any) error {
+// post sends req as JSON with retries and decodes the reply into resp.
+// failedMsg prefixes transport/HTTP errors and invalidMsg decode errors
+// (each driver keeps its own wording).
+func (d *driver) post(ctx context.Context, failedMsg, invalidMsg string, headers map[string]string, req, resp any) error {
 	body, err := json.Marshal(req)
 	if err != nil {
 		return err
 	}
 	raw, err := doJSONWithRetry(ctx, d.client, d.endpoint, headers, body, d.maxRetries)
 	if err != nil {
-		return fmt.Errorf("%s evaluate failed: %w", what, err)
+		return fmt.Errorf("%s: %w", failedMsg, err)
 	}
 	if err := json.Unmarshal(raw, resp); err != nil {
-		return fmt.Errorf("%s invalid JSON response: %w", what, err)
+		return fmt.Errorf("%s: %w", invalidMsg, err)
 	}
 	return nil
 }
@@ -376,11 +384,6 @@ func resolveKey(envName string) string {
 func doJSONWithRetry(ctx context.Context, client *http.Client, url string, headers map[string]string, body []byte, maxRetries int) ([]byte, error) {
 	var lastErr error
 	for attempt := 0; attempt <= maxRetries; attempt++ {
-		if attempt > 0 {
-			if err := sleepCtx(ctx, backoffDuration(attempt-1, retryAfter(lastErr))); err != nil {
-				return nil, err
-			}
-		}
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
 		if err != nil {
 			return nil, err
@@ -392,47 +395,53 @@ func doJSONWithRetry(ctx context.Context, client *http.Client, url string, heade
 				req.Header.Set(k, v)
 			}
 		}
+
 		resp, err := client.Do(req)
 		if err != nil {
 			if ctx.Err() != nil {
 				return nil, ctx.Err()
 			}
 			lastErr = err
+			if attempt == maxRetries {
+				break
+			}
+			if waitErr := sleepCtx(ctx, backoffDuration(attempt, "")); waitErr != nil {
+				return nil, waitErr
+			}
 			continue
 		}
-		respBody, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+
+		respBody, readErr := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 		resp.Body.Close()
-		if err != nil {
-			lastErr = err
+		if readErr != nil {
+			lastErr = readErr
+			if attempt == maxRetries {
+				break
+			}
+			if waitErr := sleepCtx(ctx, backoffDuration(attempt, "")); waitErr != nil {
+				return nil, waitErr
+			}
 			continue
 		}
+
 		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
 			return respBody, nil
 		}
+
+		retryable := resp.StatusCode == 408 || resp.StatusCode == 429 || resp.StatusCode == 529 || (resp.StatusCode >= 500 && resp.StatusCode <= 599)
 		snippet := string(respBody)
 		if len(snippet) > 300 {
 			snippet = snippet[:300]
 		}
-		lastErr = httpError{fmt.Errorf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(snippet)), resp.Header.Get("Retry-After")}
-		retryable := resp.StatusCode == 408 || resp.StatusCode == 429 || resp.StatusCode >= 500 && resp.StatusCode <= 599
+		lastErr = fmt.Errorf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(snippet))
 		if !retryable || attempt == maxRetries {
 			return nil, lastErr
 		}
+		if waitErr := sleepCtx(ctx, backoffDuration(attempt, resp.Header.Get("Retry-After"))); waitErr != nil {
+			return nil, waitErr
+		}
 	}
 	return nil, fmt.Errorf("upstream failed after %d retries: %w", maxRetries, lastErr)
-}
-
-// httpError is a non-2xx reply, carrying its Retry-After for the next wait.
-type httpError struct {
-	error
-	retryAfter string
-}
-
-func retryAfter(err error) string {
-	if he, ok := err.(httpError); ok {
-		return he.retryAfter
-	}
-	return ""
 }
 
 func backoffDuration(attempt int, retryAfter string) time.Duration {

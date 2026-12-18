@@ -28,6 +28,12 @@ type geminiCriteria struct {
 	FalseDescription string `json:"false_description"`
 }
 
+// geminiDecisionResp has no "nouls" fallback field, unlike sysOneResponse.
+type geminiDecisionResp struct {
+	Model   string                       `json:"model"`
+	Answers map[string]sysOneAnswerEntry `json:"answers"`
+}
+
 func (j *GeminiJudge) Evaluate(ctx context.Context, b markdown.Block, qs []circuit.Question) (Result, error) {
 	qMap := make(map[string]geminiNoulSchema, len(qs))
 	for _, q := range qs {
@@ -38,9 +44,10 @@ func (j *GeminiJudge) Evaluate(ctx context.Context, b markdown.Block, qs []circu
 		}
 	}
 	stateJSON, _ := json.Marshal(buildStateMap(b))
-	var resp sysOneResponse
-	if err := j.post(ctx, "gemini", map[string]string{"x-goog-api-key": j.apiKey},
-		geminiDecisionReq{Model: j.model, Input: string(stateJSON), Questions: qMap}, &resp); err != nil {
+	req := geminiDecisionReq{Model: j.model, Input: string(stateJSON), Questions: qMap}
+	headers := map[string]string{"x-goog-api-key": j.apiKey}
+	var resp geminiDecisionResp
+	if err := j.post(ctx, "gemini evaluate failed", "gemini invalid JSON response", headers, req, &resp); err != nil {
 		return Result{}, err
 	}
 	return j.result(qs, nouls(resp.Answers), resp.Model)

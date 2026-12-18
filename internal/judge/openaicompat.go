@@ -71,7 +71,7 @@ func (j *OpenAICompatJudge) Evaluate(ctx context.Context, b markdown.Block, qs [
 			} `json:"message"`
 		} `json:"choices"`
 	}
-	if err := j.post(ctx, j.provider+" chat-compat", j.bearer(), body, &resp); err != nil {
+	if err := j.post(ctx, j.provider+" chat-compat evaluate failed", j.provider+" invalid response JSON", j.bearer(), body, &resp); err != nil {
 		return Result{}, err
 	}
 	if len(resp.Choices) == 0 {

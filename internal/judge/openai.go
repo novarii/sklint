@@ -27,12 +27,14 @@ type openaiPredicate struct {
 }
 
 type openaiDecisionResp struct {
-	Model   string `json:"model"`
-	Answers []struct {
-		ID          string   `json:"id"`
-		Type        string   `json:"type"`
-		Probability *float64 `json:"probability"`
-	} `json:"answers"`
+	Model   string                `json:"model"`
+	Answers []openaiDecisionEntry `json:"answers"`
+}
+
+type openaiDecisionEntry struct {
+	ID          string   `json:"id"`
+	Type        string   `json:"type"`
+	Probability *float64 `json:"probability"`
 }
 
 func (j *OpenAIDecisionsJudge) Evaluate(ctx context.Context, b markdown.Block, qs []circuit.Question) (Result, error) {
@@ -46,8 +48,10 @@ func (j *OpenAIDecisionsJudge) Evaluate(ctx context.Context, b markdown.Block, q
 		})
 	}
 	stateJSON, _ := json.Marshal(buildStateMap(b))
+	req := openaiDecisionReq{Model: j.model, Input: string(stateJSON), Questions: preds}
 	var resp openaiDecisionResp
-	if err := j.post(ctx, "openai decisions", j.bearer(), openaiDecisionReq{Model: j.model, Input: string(stateJSON), Questions: preds}, &resp); err != nil {
+	err := j.post(ctx, "openai decisions evaluate failed", "openai decisions invalid JSON response", j.bearer(), req, &resp)
+	if err != nil {
 		return Result{}, err
 	}
 	got := make(map[string]*float64, len(resp.Answers))

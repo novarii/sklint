@@ -23,7 +23,6 @@ type sysOneNoulSchema struct {
 	Criteria     map[string]string `json:"criteria"`
 }
 
-// sysOneResponse is also Gemini's reply shape (which never sets Nouls).
 type sysOneResponse struct {
 	Model   string                       `json:"model"`
 	Answers map[string]sysOneAnswerEntry `json:"answers"`
@@ -51,8 +50,9 @@ func (j *SystemOneJudge) Evaluate(ctx context.Context, b markdown.Block, qs []ci
 			Criteria:     map[string]string{"true": q.TrueDescription, "false": q.FalseDescription},
 		}
 	}
+	req := sysOneRequest{Model: j.model, State: buildStateMap(b), Questions: qMap}
 	var resp sysOneResponse
-	if err := j.post(ctx, j.provider, j.bearer(), sysOneRequest{Model: j.model, State: buildStateMap(b), Questions: qMap}, &resp); err != nil {
+	if err := j.post(ctx, j.provider+" evaluate failed", j.provider+" invalid JSON response", j.bearer(), req, &resp); err != nil {
 		return Result{}, err
 	}
 	src := resp.Answers
