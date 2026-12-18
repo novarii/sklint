@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/novarii/sklint/internal/circuit"
+	"github.com/novarii/sklint/internal/jsonx"
 	"github.com/novarii/sklint/internal/markdown"
 	"github.com/novarii/sklint/internal/redact"
 )
@@ -313,6 +314,11 @@ func (d *driver) post(ctx context.Context, failedMsg, invalidMsg string, headers
 	raw, err := doJSONWithRetry(ctx, d.client, d.endpoint, headers, body, d.maxRetries)
 	if err != nil {
 		return fmt.Errorf("%s: %w", failedMsg, err)
+	}
+	// A key given twice anywhere (an answer, a probability, "answers")
+	// would otherwise decode as its last value: refuse it.
+	if err := jsonx.UniqueKeys(raw); err != nil {
+		return fmt.Errorf("%s: %w", invalidMsg, err)
 	}
 	if err := json.Unmarshal(raw, resp); err != nil {
 		return fmt.Errorf("%s: %w", invalidMsg, err)

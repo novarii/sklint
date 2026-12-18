@@ -20,9 +20,10 @@ type Entry struct {
 }
 
 // FormatVersion is bumped whenever how answers are validated changes, so
-// entries written under looser rules are never reused. v2: answers must be
-// complete (an older build cached missing answers as 0).
-const FormatVersion = "f2"
+// entries written under looser rules are never reused. f2: answers must be
+// complete (an older build cached missing answers as 0). f3: no key may
+// repeat anywhere in a reply or entry.
+const FormatVersion = "f3"
 
 // namespace is sklint's own directory under the cache root; cache clear
 // removes only this, so a shared root (SKLINT_CACHE_DIR) is safe.
@@ -106,7 +107,7 @@ func (s *Store) Get(provider, model, key string) (Entry, bool) {
 		Scores json.RawMessage `json:"scores"`
 	}
 	var scores map[string]*float64
-	if err := json.Unmarshal(raw, &strict); err != nil || jsonx.UniqueKeys(strict.Scores) != nil || json.Unmarshal(strict.Scores, &scores) != nil {
+	if jsonx.UniqueKeys(raw) != nil || json.Unmarshal(raw, &strict) != nil || json.Unmarshal(strict.Scores, &scores) != nil {
 		return Entry{}, false
 	}
 	e := Entry{Model: strict.Model, Scores: make(map[string]float64, len(scores))}
