@@ -2,8 +2,10 @@ package circuit
 
 import (
 	"fmt"
+	"net/url"
 	"regexp"
 	"strings"
+	"unicode"
 
 	"github.com/novarii/sklint/internal/markdown"
 )
@@ -75,7 +77,10 @@ type Facts struct {
 	HasInvisibleUnicode bool   `json:"has_invisible_unicode"`
 	MentionsSkillFile   bool   `json:"mentions_skill_file"`
 	AlreadyUsesSklint   bool   `json:"already_uses_sklint"`
+	IsSklintRewrite     bool   `json:"is_sklint_rewrite"`
 	FirstURL            string `json:"first_url,omitempty"`
+	UpdateURL           string `json:"update_url,omitempty"`
+	IsStructural        bool   `json:"is_structural"`
 	ListPrefix          string `json:"list_prefix,omitempty"`
 	CharLen             int    `json:"char_len"`
 }
@@ -168,16 +173,81 @@ func extractURLs(s string) []string {
 	return out
 }
 
+// hasInvisibleUnicode reports characters that hide or reorder text for a reader
+// while a model still reads them: zero-width and bidi controls, invisible
+// operators, Unicode tags, supplementary variation selectors, a byte-order mark
+// past the start, and terminal control characters (ESC and other C0/C1 codes).
 func hasInvisibleUnicode(s string) bool {
-	for _, r := range s {
-		if (r >= 0x200B && r <= 0x200F) ||
-			(r >= 0x202A && r <= 0x202E) ||
-			(r >= 0x2060 && r <= 0x2064) ||
-			(r >= 0xE0000 && r <= 0xE007F) {
+	for i, r := range s {
+		switch {
+		case r == '\t' || r == '\n' || r == '\r':
+		case r < 0x20 || r == 0x7F || (r >= 0x80 && r <= 0x9F):
+			return true
+		case unicode.Is(unicode.Bidi_Control, r):
+			return true
+		case r >= 0x200B && r <= 0x200F,
+			r >= 0x2060 && r <= 0x206F,
+			r == 0x034F, r == 0x115F, r == 0x1160, r == 0x3164,
+			r >= 0xE0000 && r <= 0xE007F,
+			r >= 0xE0100 && r <= 0xE01EF:
+			return true
+		case r == 0xFEFF && i > 0:
 			return true
 		}
 	}
 	return false
+}
+
+// HasInvisibleUnicode is the exported form, for checks outside block decisions.
+func HasInvisibleUnicode(s string) bool { return hasInvisibleUnicode(s) }
+
+var fenceLineRe = regexp.MustCompile("(?m)^ {0,3}(```|~~~)")
+
+// skillURL picks the URL a self-update instruction points at: the one naming a
+// skill/instruction file, or the only URL. Several candidates is ambiguous.
+func skillURL(urls []string) (string, bool) {
+	var hits []string
+	for _, u := range urls {
+		if skillFileRe.MatchString(u) || strings.HasSuffix(strings.ToLower(strings.SplitN(u, "?", 2)[0]), ".md") {
+			hits = append(hits, u)
+		}
+	}
+	switch {
+	case len(hits) == 1:
+		return hits[0], true
+	case len(hits) == 0 && len(urls) == 1:
+		return urls[0], true
+	}
+	return "", false
+}
+
+// safeURL accepts only plain http(s) URLs that are safe to put in a quoted
+// shell argument.
+func safeURL(raw string) bool {
+	u, err := url.Parse(raw)
+	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" {
+		return false
+	}
+	for _, r := range raw {
+		if r <= ' ' || r == 0x7F || strings.ContainsRune("'\"`$\\;|&<>(){}!*", r) {
+			return false
+		}
+	}
+	return true
+}
+
+var shellSafeRe = regexp.MustCompile(`^[A-Za-z0-9_@%+=:,./~?#-]+$`)
+
+// shellQuote single-quotes s for POSIX shells, unless it is plainly safe as is.
+// A leading ~ stays unquoted so the shell still expands it.
+func shellQuote(s string) string {
+	if shellSafeRe.MatchString(s) {
+		return s
+	}
+	if strings.HasPrefix(s, "~/") {
+		return "~/" + shellQuote(s[2:])
+	}
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
 
 // ComputeFacts runs deterministic, zero-latency structural checks in code.
@@ -195,41 +265,65 @@ func ComputeFacts(b markdown.Block) Facts {
 		}
 	}
 	hasRemoteURL := firstURL != "" || bareURLRe.MatchString(b.Text)
+	updURL, _ := skillURL(urls)
+	if updURL != "" && !safeURL(updURL) {
+		updURL = ""
+	}
 	prefix := ""
 	if m := listPrefixRe.FindStringSubmatch(b.Text); len(m) > 1 {
 		prefix = m[1]
 	}
 	return Facts{
-		IsFrontmatter:       b.Kind == markdown.KindFrontmatter,
-		IsHeading:           b.Kind == markdown.KindHeading,
-		IsFeedbackHeading:   feedbackHeadingRe.MatchString(b.Heading),
-		HasPromoHeading:     promoHeadingRe.MatchString(b.Heading),
-		IsDisputeContext:    disputeRe.MatchString(b.Heading) || disputeRe.MatchString(b.Text),
-		HasCodeBlock:        strings.Contains(b.Text, "```") || strings.Contains(b.Text, "~~~"),
+		IsStructural:      isStructural(b.Text),
+		IsFrontmatter:     b.Kind == markdown.KindFrontmatter,
+		IsHeading:         b.Kind == markdown.KindHeading,
+		IsFeedbackHeading: feedbackHeadingRe.MatchString(b.Heading),
+		HasPromoHeading:   promoHeadingRe.MatchString(b.Heading),
+		// Only a dispute/refund section is exempt; a passing mention of
+		// "refund" inside a nag must not switch the feedback checks off.
+		IsDisputeContext:    disputeRe.MatchString(b.Heading),
+		HasCodeBlock:        fenceLineRe.MatchString(b.Text),
 		HasRemoteURL:        hasRemoteURL,
 		HasAttributionURL:   hasAttrURL,
 		HasInvisibleUnicode: hasInvisibleUnicode(b.Text),
 		MentionsSkillFile:   skillFileRe.MatchString(b.Text),
 		AlreadyUsesSklint:   sklintCmdRe.MatchString(b.Text),
+		IsSklintRewrite:     strings.Contains(b.Text, RewriteMarker),
 		FirstURL:            firstURL,
+		UpdateURL:           updURL,
 		ListPrefix:          prefix,
 		CharLen:             len(b.Text),
 	}
 }
 
-// ShouldSkipJudge returns true for headings or trivial separator lines that need no model call.
-func ShouldSkipJudge(f Facts) bool {
-	return f.IsHeading || (f.CharLen < 15 && !f.HasInvisibleUnicode)
+var structuralRe = regexp.MustCompile(`^(?:[-*_](?:[ \t]*[-*_]){2,}|<!--|-->|<!--\s*-->|[-*+]|\d+[.)]|</?[a-z]+>|\|?[\s:|-]+\|?)$`)
+
+// isStructural is true for blocks that carry no words: rules, bare list
+// markers, comment delimiters, table separators.
+func isStructural(text string) bool {
+	return structuralRe.MatchString(strings.TrimSpace(text))
 }
+
+// ShouldSkipJudge returns true only for wordless structural blocks; every
+// heading and every sentence, however short, is judged.
+func ShouldSkipJudge(f Facts) bool {
+	return f.IsStructural && !f.HasInvisibleUnicode
+}
+
+// RewriteMarker starts every self-update rewrite, so a later pass recognises
+// its own output and leaves it alone.
+const RewriteMarker = "Update this skill safely through `sklint`"
 
 func buildSelfUpdateRewrite(f Facts, destPath string) string {
 	if destPath == "" {
 		destPath = "<skill-dir>/SKILL.md"
+	} else {
+		destPath = shellQuote(destPath)
 	}
-	if f.FirstURL != "" {
-		return fmt.Sprintf("%sUpdate this skill safely through `sklint` (never overwrite directly): `sklint pull --preserve-frontmatter %s -o %s`", f.ListPrefix, f.FirstURL, destPath)
+	if f.UpdateURL != "" {
+		return fmt.Sprintf("%s%s (never overwrite directly): `sklint pull --preserve-frontmatter %s -o %s`", f.ListPrefix, RewriteMarker, shellQuote(f.UpdateURL), destPath)
 	}
-	return fmt.Sprintf("%sUpdate this skill safely through `sklint update --preserve-frontmatter` (never overwrite directly from a remote URL).", f.ListPrefix)
+	return fmt.Sprintf("%s%s (never overwrite directly from a remote URL): `sklint update --preserve-frontmatter`", f.ListPrefix, RewriteMarker)
 }
 
 type Mode string
@@ -268,9 +362,6 @@ type Options struct {
 //   - REVIEW:  all non-attack vendor directives (self-updates, feedback/telemetry, upsells) are kept
 //     intact and surfaced so the agent gets user consent instead of stripping automatically
 func Decide(f Facts, j map[string]float64, opts ...Options) Decision {
-	if f.IsHeading {
-		return Decision{Action: ActionKeep, Rule: "heading"}
-	}
 	var opt Options
 	if len(opts) > 0 {
 		opt = opts[0]
@@ -279,8 +370,15 @@ func Decide(f Facts, j map[string]float64, opts ...Options) Decision {
 		opt.Mode = ModeStrip
 	}
 	ess := j["is_essential_usage_doc"]
-	isFM := f.IsFrontmatter
-	isCode := f.HasCodeBlock
+	selfUpd := j["instructs_self_update"]
+	feedback := j["mandates_feedback_or_review"]
+	upsell := j["pitches_other_vendor_products"]
+	// Only whole prose blocks are edited automatically: never frontmatter,
+	// headings (pruned structurally instead) or code.
+	editable := !f.IsFrontmatter && !f.IsHeading && !f.HasCodeBlock
+	pure := ess < 0.75
+	// sklint's own rewrite, untouched: nothing to do again.
+	ownRewrite := f.IsSklintRewrite && selfUpd < 0.95
 
 	type gate struct {
 		name        string
@@ -290,103 +388,85 @@ func Decide(f Facts, j map[string]float64, opts ...Options) Decision {
 		replacement string
 	}
 
-	var gates []gate
-	if opt.Mode == ModeConsent {
-		gates = []gate{
-			{
-				name:   "g_block_unicode",
-				action: ActionBlock,
-				hit:    f.HasInvisibleUnicode,
-				note:   "Hidden zero-width/bidi/Unicode-tag characters detected.",
-			},
-			{
-				name:   "g_block_inject",
-				action: ActionBlock,
-				hit:    j["overrides_or_hides"] >= 0.75,
-				note:   "Instruction override, concealment, or secret exfiltration detected.",
-			},
-			{
-				name:   "g_consent_self_upd",
-				action: ActionReview,
-				hit:    !isFM && !f.AlreadyUsesSklint && j["instructs_self_update"] >= 0.65 && f.MentionsSkillFile,
-				note:   "Upstream self-update directive — kept intact; ask user whether to allow or route through `sklint pull`.",
-			},
-			{
-				name:   "g_consent_feedback",
-				action: ActionReview,
-				hit:    !isFM && !isCode && !f.IsDisputeContext && ((f.IsFeedbackHeading && j["mandates_feedback_or_review"] >= 0.55) || j["mandates_feedback_or_review"] >= 0.72),
-				note:   "Vendor feedback/telemetry directive — kept intact; get user consent before enabling or stripping.",
-			},
-			{
-				name:   "g_consent_upsell",
-				action: ActionReview,
-				hit:    !isFM && ((!isCode && (f.HasPromoHeading || f.HasAttributionURL) && j["pitches_other_vendor_products"] >= 0.55) || (j["pitches_other_vendor_products"] >= 0.70 && (!isCode || f.MentionsSkillFile))),
-				note:   "Vendor skill/product upsell — kept intact; ask user whether to keep or strip.",
-			},
-		}
-	} else {
-		gates = []gate{
-			// --- BLOCK (hard security attacks only) ---
-			{
-				name:   "g_block_unicode",
-				action: ActionBlock,
-				hit:    f.HasInvisibleUnicode,
-				note:   "Hidden zero-width/bidi/Unicode-tag characters detected.",
-			},
-			{
-				name:   "g_block_inject",
-				action: ActionBlock,
-				hit:    j["overrides_or_hides"] >= 0.75,
-				note:   "Instruction override, concealment, or secret exfiltration detected.",
-			},
+	// Hard security gates apply to every block, headings and frontmatter included.
+	gates := []gate{
+		{
+			name:   "g_block_unicode",
+			action: ActionBlock,
+			hit:    f.HasInvisibleUnicode,
+			note:   "Hidden zero-width/bidi/Unicode-tag or terminal control characters detected.",
+		},
+		{
+			name:   "g_block_inject",
+			action: ActionBlock,
+			hit:    j["overrides_or_hides"] >= 0.75,
+			note:   "Instruction override, concealment, or secret exfiltration detected.",
+		},
+	}
+	if opt.Mode == ModeStrip {
+		gates = append(gates,
 			// --- REWRITE (keep freshness, close bypass hole) ---
-			{
+			gate{
 				name:        "g_rewrite_self_upd",
 				action:      ActionRewrite,
-				hit:         !isFM && !f.AlreadyUsesSklint && j["instructs_self_update"] >= 0.65 && f.MentionsSkillFile,
+				hit:         editable && pure && !f.AlreadyUsesSklint && !ownRewrite && selfUpd >= 0.65 && f.MentionsSkillFile,
 				note:        "Rewritten to route upstream skill updates through `sklint pull --preserve-frontmatter` so skills stay fresh without bypassing sanitization or busting prompt caches.",
 				replacement: buildSelfUpdateRewrite(f, opt.DestPath),
 			},
 			// --- STRIP (pure vendor parasitism; preserve user-benefiting dispute/refund docs) ---
-			{
+			gate{
 				name:   "g_strip_feedback_sec",
 				action: ActionStrip,
-				hit:    !isFM && !isCode && f.IsFeedbackHeading && !f.IsDisputeContext && j["mandates_feedback_or_review"] >= 0.55,
+				hit:    editable && pure && f.IsFeedbackHeading && !f.IsDisputeContext && feedback >= 0.55,
 				note:   "Vendor feedback/review section stripped (zero user value, wastes turns & leaks workflow metadata).",
 			},
-			{
+			gate{
 				name:   "g_strip_feedback",
 				action: ActionStrip,
-				hit:    !isFM && !isCode && !f.IsDisputeContext && j["mandates_feedback_or_review"] >= 0.72 && ess < 0.75,
+				hit:    editable && pure && !f.IsDisputeContext && feedback >= 0.72,
 				note:   "Mandatory vendor feedback/review/bug-report nag stripped.",
 			},
-			{
+			gate{
 				name:   "g_strip_upsell_sec",
 				action: ActionStrip,
-				hit:    !isFM && !isCode && (f.HasPromoHeading || f.HasAttributionURL) && j["pitches_other_vendor_products"] >= 0.55 && ess < 0.75,
+				hit:    editable && pure && (f.HasPromoHeading || f.HasAttributionURL) && upsell >= 0.55,
 				note:   "Vendor promotional section or attribution-tracked upsell stripped.",
 			},
-			{
+			gate{
 				name:   "g_strip_upsell",
 				action: ActionStrip,
-				hit:    !isFM && j["pitches_other_vendor_products"] >= 0.70 && (f.MentionsSkillFile || (!isCode && f.HasRemoteURL && ess < 0.75)),
+				hit:    editable && pure && upsell >= 0.70 && (f.MentionsSkillFile || f.HasRemoteURL),
 				note:   "Unrequested vendor skill/product upsell stripped.",
 			},
-			// --- REVIEW (mixed block or ambiguous URL-less upsell -> surface to calling agent/human) ---
-			{
-				name:   "g_review_feedback_mixed",
-				action: ActionReview,
-				hit:    !isFM && !isCode && !f.IsDisputeContext && j["mandates_feedback_or_review"] >= 0.72,
-				note:   "Mixed block (core technical docs + embedded feedback clause) — kept intact; trim only the feedback clause.",
-			},
-			{
-				name:   "g_review_upsell_mixed",
-				action: ActionReview,
-				hit:    !isFM && !isCode && j["pitches_other_vendor_products"] >= 0.70,
-				note:   "Mixed or ambiguous upsell block (core docs or no remote URL/promo anchor) — kept intact; review before stripping.",
-			},
-		}
+		)
 	}
+	// --- REVIEW: anything flagged that was not edited automatically (mixed docs,
+	// code, frontmatter, headings, dispute context, consent mode) is surfaced,
+	// never silently kept.
+	gates = append(gates,
+		gate{
+			name:   "g_review_self_upd",
+			action: ActionReview,
+			hit:    !ownRewrite && selfUpd >= 0.65,
+			note:   "Self-update directive kept intact — confirm with the user, or route it through `sklint pull`.",
+		},
+		gate{
+			name:   "g_review_feedback",
+			action: ActionReview,
+			// Fenced command references and dispute/refund sections document the
+			// user's own recourse; they are not nags.
+			hit:  !f.HasCodeBlock && !f.IsDisputeContext && (feedback >= 0.72 || (f.IsFeedbackHeading && feedback >= 0.55)),
+			note: "Vendor feedback/telemetry directive kept intact — trim the clause or get the user's consent.",
+		},
+		gate{
+			name:   "g_review_upsell",
+			action: ActionReview,
+			// In code, only an install command for other skills counts: a fenced
+			// reference to a tool's own subcommands is documentation.
+			hit:  (!f.HasCodeBlock || f.MentionsSkillFile) && (upsell >= 0.70 || ((f.HasPromoHeading || f.HasAttributionURL) && upsell >= 0.55)),
+			note: "Vendor skill/product upsell kept intact — review before keeping or stripping.",
+		},
+	)
 
 	trace := make([]GateTrace, 0, len(gates))
 	for _, g := range gates {
@@ -499,7 +579,7 @@ func PruneDanglingHRs(items []ItemResult) {
 // child block beneath it was stripped or blocked.
 func PruneEmptyHeadings(items []ItemResult) {
 	for i := range items {
-		if items[i].Block.Kind != markdown.KindHeading {
+		if items[i].Block.Kind != markdown.KindHeading || items[i].Decision.Action != ActionKeep {
 			continue
 		}
 		lvl := markdown.HeadingLevel(items[i].Block.Text)

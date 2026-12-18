@@ -43,7 +43,7 @@ type sysOneResponse struct {
 }
 
 type sysOneAnswerEntry struct {
-	Noul float64 `json:"noul"`
+	Noul *float64 `json:"noul"`
 }
 
 func (j *SystemOneJudge) Evaluate(ctx context.Context, b markdown.Block, qs []circuit.Question) (Result, error) {
@@ -84,9 +84,13 @@ func (j *SystemOneJudge) Evaluate(ctx context.Context, b markdown.Block, qs []ci
 	if len(src) == 0 {
 		src = parsed.Nouls
 	}
-	scores := make(map[string]float64, len(qs))
-	for _, q := range qs {
-		scores[q.ID] = src[q.ID].Noul
+	got := make(map[string]*float64, len(src))
+	for id, a := range src {
+		got[id] = a.Noul
+	}
+	scores, err := completeScores(j.provider, qs, got)
+	if err != nil {
+		return Result{}, err
 	}
 	mod := parsed.Model
 	if mod == "" {

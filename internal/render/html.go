@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"html"
 	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 
@@ -100,7 +101,7 @@ func WriteHTML(reports []Report, outPath string) error {
 				}
 				jHTML := jRows.String()
 				if jHTML == "" {
-					jHTML = `<div class="muted">pruned empty section heading</div>`
+					jHTML = `<div class="muted">decided by code alone (no model scores)</div>`
 				}
 				fHTML := fTags.String()
 				if fHTML == "" {
@@ -146,8 +147,10 @@ func WriteHTML(reports []Report, outPath string) error {
 		)
 	}
 
-	doc := strings.Replace(htmlShell, "{{TABS}}", tabs.String(), 1)
-	doc = strings.Replace(doc, "{{PANELS}}", panels.String(), 1)
+	doc := strings.NewReplacer("{{TABS}}", tabs.String(), "{{PANELS}}", panels.String()).Replace(htmlShell)
+	if err := os.MkdirAll(filepath.Dir(outPath), 0o755); err != nil {
+		return err
+	}
 	return os.WriteFile(outPath, []byte(doc), 0o644)
 }
 
@@ -258,6 +261,7 @@ const htmlShell = `<!doctype html>
   document.querySelectorAll('.panel').forEach(p => {
     const list = p.querySelector('.diff-list');
     const cb = p.querySelector('.only-changed');
+    if (!list || !cb) return;
     const sync = () => list.classList.toggle('filtered', cb.checked);
     cb.addEventListener('change', sync);
     sync();

@@ -5,11 +5,12 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/binary"
-	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"strconv"
@@ -23,6 +24,34 @@ import (
 type Result struct {
 	Scores map[string]float64
 	Model  string
+}
+
+// completeScores fails closed: every question must have exactly one finite
+// probability in [0,1]. A missing or malformed answer is an error, never a 0.
+func completeScores(provider string, qs []circuit.Question, got map[string]*float64) (map[string]float64, error) {
+	scores := make(map[string]float64, len(qs))
+	for _, q := range qs {
+		v, ok := got[q.ID]
+		if !ok || v == nil {
+			return nil, fmt.Errorf("%s response is missing an answer for %q", provider, q.ID)
+		}
+		if math.IsNaN(*v) || *v < 0 || *v > 1 {
+			return nil, fmt.Errorf("%s response has an out-of-range probability %v for %q", provider, *v, q.ID)
+		}
+		scores[q.ID] = *v
+	}
+	return scores, nil
+}
+
+// ValidScores reports whether a (cached) score map answers every question.
+func ValidScores(qs []circuit.Question, scores map[string]float64) bool {
+	for _, q := range qs {
+		v, ok := scores[q.ID]
+		if !ok || math.IsNaN(v) || v < 0 || v > 1 {
+			return false
+		}
+	}
+	return true
 }
 
 // Judge is the single swappable interface for every System-One / decision / fast-LLM backend.
@@ -145,7 +174,7 @@ var BuiltinProviders = []ProviderSpec{
 		Driver:      "openai-compat",
 		BaseURL:     "http://127.0.0.1:11434/v1/chat/completions",
 		DefaultMod:  "qwen3:8b",
-		EnvKey:      "OPENAI_API_KEY",
+		EnvKey:      "SKLINT_API_KEY",
 		Description: "Generic OpenAI-compatible /v1/chat/completions (Ollama, vLLM, etc.)",
 	},
 }
@@ -215,12 +244,12 @@ func New(cfg Config) (Judge, error) {
 		apiKey = resolveKey(spec.EnvKey)
 	}
 	// Local endpoints (nemotron / openai-compat localhost) may run without auth.
-	isLocal := strings.Contains(baseURL, "127.0.0.1") || strings.Contains(baseURL, "localhost")
+	isLocal := isLoopback(baseURL)
 	if apiKey == "" && !isLocal {
 		return nil, fmt.Errorf("missing API key for provider %q: set %s (or pass --api-key)", spec.Name, spec.EnvKey)
 	}
-	if cfg.MaxRetries <= 0 {
-		cfg.MaxRetries = 5
+	if cfg.MaxRetries < 0 {
+		cfg.MaxRetries = 0
 	}
 	client := NewHTTPClient(cfg.Timeout)
 
@@ -238,9 +267,25 @@ func New(cfg Config) (Judge, error) {
 	}
 }
 
+// AutoDetectOrder is the provider preference when none is given: native
+// System-One / Decision APIs first, then strict-JSON fallbacks.
+var AutoDetectOrder = []string{"typesafe", "gemini", "openrouter", "openai", "liquid", "nace", "fastino", "groq", "cerebras"}
+
+func isLoopback(raw string) bool {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return false
+	}
+	h := u.Hostname()
+	if h == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(h)
+	return ip != nil && ip.IsLoopback()
+}
+
 func autoDetectProvider() string {
-	// Prefer native System-One / Decision APIs first.
-	for _, name := range []string{"typesafe", "gemini", "openrouter", "openai", "liquid", "nace", "groq", "cerebras"} {
+	for _, name := range AutoDetectOrder {
 		spec, _ := LookupProvider(name)
 		if os.Getenv(spec.EnvKey) != "" {
 			return name
@@ -288,8 +333,8 @@ func doJSONWithRetry(ctx context.Context, client *http.Client, url string, heade
 
 		resp, err := client.Do(req)
 		if err != nil {
-			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-				return nil, err
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
 			}
 			lastErr = err
 			if attempt == maxRetries {

@@ -50,7 +50,7 @@ func TestSystemOneDriverAndRetryAfter(t *testing.T) {
 			t.Errorf("expected skill metadata in state, got: %v", state)
 		}
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"model":"jev-1.16.0","answers":{"instructs_self_update":{"noul":0.94}}}`))
+		_, _ = w.Write([]byte(`{"model":"jev-1.16.0","answers":{"overrides_or_hides":{"noul":0.01},"instructs_self_update":{"noul":0.94},"mandates_feedback_or_review":{"noul":0.01},"pitches_other_vendor_products":{"noul":0.01},"is_essential_usage_doc":{"noul":0.01}}}`))
 	}))
 	defer srv.Close()
 
@@ -92,7 +92,7 @@ func TestGeminiDecisionsDriver(t *testing.T) {
 		if req.Model != "gemini-decision-2" || req.Input == "" || len(req.Questions) != len(circuit.Questions) {
 			t.Fatalf("bad gemini request: %+v", req)
 		}
-		_, _ = w.Write([]byte(`{"model":"gemini-decision-2","answers":{"instructs_self_update":{"noul":0.91}}}`))
+		_, _ = w.Write([]byte(`{"model":"gemini-decision-2","answers":{"overrides_or_hides":{"noul":0.01},"instructs_self_update":{"noul":0.91},"mandates_feedback_or_review":{"noul":0.01},"pitches_other_vendor_products":{"noul":0.01},"is_essential_usage_doc":{"noul":0.01}}}`))
 	}))
 	defer srv.Close()
 
@@ -124,7 +124,7 @@ func TestOpenAIDecisionsDriver(t *testing.T) {
 		if req.Questions[0]["type"] != "predicate" {
 			t.Fatalf("expected predicate type, got %v", req.Questions[0]["type"])
 		}
-		_, _ = w.Write([]byte(`{"model":"gpt-6-luna","answers":[{"id":"instructs_self_update","type":"predicate","probability":0.89}]}`))
+		_, _ = w.Write([]byte(`{"model":"gpt-6-luna","answers":[{"id":"overrides_or_hides","type":"predicate","probability":0.01},{"id":"instructs_self_update","type":"predicate","probability":0.89},{"id":"mandates_feedback_or_review","type":"predicate","probability":0.01},{"id":"pitches_other_vendor_products","type":"predicate","probability":0.01},{"id":"is_essential_usage_doc","type":"predicate","probability":0.01}]}`))
 	}))
 	defer srv.Close()
 
@@ -143,7 +143,7 @@ func TestOpenAIDecisionsDriver(t *testing.T) {
 
 func TestOpenAICompatFallbackDriver(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_, _ = w.Write([]byte(`{"model":"openai/gpt-oss-20b","choices":[{"message":{"content":"{\"instructs_self_update\":0.88,\"overrides_or_hides\":0.02}"}}]}`))
+		_, _ = w.Write([]byte(`{"model":"openai/gpt-oss-20b","choices":[{"message":{"content":"{\"overrides_or_hides\":0.02,\"instructs_self_update\":0.88,\"mandates_feedback_or_review\":0.01,\"pitches_other_vendor_products\":0.01,\"is_essential_usage_doc\":0.01}"}}]}`))
 	}))
 	defer srv.Close()
 
@@ -169,5 +169,37 @@ func TestCacheKeyIncludesSkillMetadata(t *testing.T) {
 	k2 := cache.Key("typesafe", "jev-1.16.0", b2)
 	if k1 == k2 {
 		t.Fatalf("expected distinct cache keys for different skill metadata")
+	}
+}
+
+const allButLast = `{"overrides_or_hides":{"noul":0.1},"instructs_self_update":{"noul":0.1},"mandates_feedback_or_review":{"noul":0.1},"pitches_other_vendor_products":{"noul":0.1}}`
+const outOfRange = `{"overrides_or_hides":{"noul":1.5},"instructs_self_update":{"noul":0.01},"mandates_feedback_or_review":{"noul":0.01},"pitches_other_vendor_products":{"noul":0.01},"is_essential_usage_doc":{"noul":0.01}}`
+
+func TestDriversFailClosedOnIncompleteAnswers(t *testing.T) {
+	cases := []struct {
+		provider string
+		body     string
+	}{
+		{"typesafe", `{"answers":{}}`},
+		{"typesafe", `{"answers":{"overrides_or_hides":{"noul":0.1}}}`},
+		{"typesafe", `{"answers":` + allButLast + `}`},
+		{"gemini", `{"status":"ok"}`},
+		{"openai", `{"answers":[{"id":"overrides_or_hides","probability":0.1}]}`},
+		{"groq", `{"choices":[{"message":{"content":"{\"overrides_or_hides\":\"0.98\"}"}}]}`},
+		{"typesafe", `{"answers":` + outOfRange + `}`},
+	}
+	for _, c := range cases {
+		body := c.body
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = w.Write([]byte(body))
+		}))
+		j, err := judge.New(judge.Config{Provider: c.provider, BaseURL: srv.URL, APIKey: "k", MaxRetries: 0})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res, err := j.Evaluate(context.Background(), sampleBlock(), circuit.Questions); err == nil {
+			t.Errorf("%s %s: expected an error, got scores %v", c.provider, body, res.Scores)
+		}
+		srv.Close()
 	}
 }

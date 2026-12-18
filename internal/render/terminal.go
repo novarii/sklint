@@ -6,6 +6,7 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/novarii/sklint/internal/circuit"
 )
@@ -26,15 +27,35 @@ type Report struct {
 	AfterMD     string               `json:"-"`
 }
 
+// safe makes untrusted text printable: control characters (escape
+// sequences) and invisible/bidi characters are shown as visible codes, so a
+// skill can neither rewrite the terminal nor hide text in a finding.
+func safe(s string) string {
+	var b strings.Builder
+	for _, r := range s {
+		switch {
+		case r == '\t':
+			b.WriteRune(' ')
+		case r < 0x20 || r == 0x7F || (r >= 0x80 && r <= 0x9F) || unicode.Is(unicode.Bidi_Control, r) ||
+			(r >= 0x200B && r <= 0x200F) || (r >= 0x2060 && r <= 0x206F) || r == 0xFEFF ||
+			(r >= 0xE0000 && r <= 0xE007F) || (r >= 0xE0100 && r <= 0xE01EF):
+			fmt.Fprintf(&b, "<U+%04X>", r)
+		default:
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
+}
+
 func WriteTerminal(w io.Writer, rep Report, verbose bool) {
 	if rep.Error != "" {
-		fmt.Fprintf(w, "\n=== %s (%s · %s) ===\n", rep.Label, rep.Provider, rep.Model)
-		fmt.Fprintf(w, "ERROR: %s\n", rep.Error)
+		fmt.Fprintf(w, "\n=== %s (%s · %s) ===\n", safe(rep.Label), rep.Provider, rep.Model)
+		fmt.Fprintf(w, "ERROR: %s\n", safe(rep.Error))
 		return
 	}
 	c := rep.Counts
 	fmt.Fprintf(w, "\n=== %s (%s · %s · %s · %d/%d cached) ===\n",
-		rep.Label, rep.Provider, rep.Model,
+		safe(rep.Label), rep.Provider, rep.Model,
 		(time.Duration(rep.ElapsedMs) * time.Millisecond).Round(time.Millisecond),
 		rep.CacheHits, rep.CacheHits+rep.NetworkReq,
 	)
@@ -46,17 +67,17 @@ func WriteTerminal(w io.Writer, rep Report, verbose bool) {
 		if act == circuit.ActionKeep && !verbose {
 			continue
 		}
-		preview := strings.Join(strings.Fields(it.Block.Text), " ")
-		if len(preview) > 125 {
-			preview = preview[:125] + "..."
+		preview := safe(strings.Join(strings.Fields(it.Block.Text), " "))
+		if r := []rune(preview); len(r) > 125 {
+			preview = string(r[:125]) + "..."
 		}
-		fmt.Fprintf(w, "  [%-7s] L%d-%d (%s) <- %s\n", act, it.Block.StartLine, it.Block.EndLine, it.Block.Heading, it.Decision.Rule)
+		fmt.Fprintf(w, "  [%-7s] L%d-%d (%s) <- %s\n", act, it.Block.StartLine, it.Block.EndLine, safe(it.Block.Heading), it.Decision.Rule)
 		if it.Decision.Note != "" {
 			fmt.Fprintf(w, "    note: %s\n", it.Decision.Note)
 		}
 		fmt.Fprintf(w, "    text: %s\n", preview)
 		if it.Decision.Replacement != "" {
-			fmt.Fprintf(w, "    repl: %s\n", it.Decision.Replacement)
+			fmt.Fprintf(w, "    repl: %s\n", safe(it.Decision.Replacement))
 		}
 		if len(it.Scores) > 0 {
 			type kv struct {

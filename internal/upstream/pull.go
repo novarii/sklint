@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -22,7 +23,10 @@ type LockEntry struct {
 	LastModified   string `json:"last_modified,omitempty"`
 	UpstreamSHA256 string `json:"upstream_sha256"`
 	CleanSHA256    string `json:"clean_sha256"`
-	UpdatedAt      string `json:"updated_at"`
+	// Policy fingerprints how the clean copy was made (mode, question set,
+	// provider, model); a change means the upstream must be re-judged.
+	Policy    string `json:"policy,omitempty"`
+	UpdatedAt string `json:"updated_at"`
 }
 
 type Lockfile struct {
@@ -43,10 +47,43 @@ func SHA256Hex(s string) string {
 	return hex.EncodeToString(sum[:])
 }
 
-// Fetch downloads an upstream SKILL.md with retries, size cap (5 MB), and optional ETag/Last-Modified.
-func Fetch(ctx context.Context, client *http.Client, rawURL, etag, lastMod string) (FetchResult, error) {
+// MaxSkillBytes caps an upstream SKILL.md; anything larger is refused, never truncated.
+const MaxSkillBytes = 5 << 20
+
+// Fetch downloads an upstream SKILL.md with retries, a size cap and optional
+// ETag/Last-Modified. It only accepts a complete 200 response with a non-empty
+// text body (or 304 when it asked conditionally).
+func Fetch(ctx context.Context, client *http.Client, rawURL, etag, lastMod string, maxRetries int) (FetchResult, error) {
+	if maxRetries < 0 {
+		maxRetries = 0
+	}
+	u, err := url.Parse(rawURL)
+	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" {
+		return FetchResult{}, fmt.Errorf("not an http(s) URL: %q", rawURL)
+	}
+	// Never follow a redirect from https down to plain http.
+	c := *client
+	c.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if len(via) >= 10 {
+			return errors.New("too many redirects")
+		}
+		if via[0].URL.Scheme == "https" && req.URL.Scheme != "https" {
+			return fmt.Errorf("refusing redirect from https to %s", req.URL.Redacted())
+		}
+		return nil
+	}
+	conditional := etag != "" || lastMod != ""
 	var lastErr error
-	for attempt := 0; attempt <= 4; attempt++ {
+	for attempt := 0; attempt <= maxRetries; attempt++ {
+		if attempt > 0 {
+			t := time.NewTimer(time.Duration(300<<(attempt-1)) * time.Millisecond)
+			select {
+			case <-ctx.Done():
+				t.Stop()
+				return FetchResult{}, ctx.Err()
+			case <-t.C:
+			}
+		}
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 		if err != nil {
 			return FetchResult{}, err
@@ -60,26 +97,33 @@ func Fetch(ctx context.Context, client *http.Client, rawURL, etag, lastMod strin
 			req.Header.Set("If-Modified-Since", lastMod)
 		}
 
-		resp, err := client.Do(req)
+		resp, err := c.Do(req)
 		if err != nil {
-			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-				return FetchResult{}, err
+			if ctx.Err() != nil {
+				return FetchResult{}, ctx.Err()
 			}
 			lastErr = err
-			time.Sleep(time.Duration(250<<attempt) * time.Millisecond)
 			continue
 		}
-		body, readErr := io.ReadAll(io.LimitReader(resp.Body, 5<<20))
+		body, readErr := io.ReadAll(io.LimitReader(resp.Body, MaxSkillBytes+1))
 		resp.Body.Close()
 		if readErr != nil {
 			lastErr = readErr
-			time.Sleep(time.Duration(250<<attempt) * time.Millisecond)
 			continue
 		}
-		if resp.StatusCode == http.StatusNotModified {
+		switch {
+		case resp.StatusCode == http.StatusNotModified && conditional:
 			return FetchResult{NotModified: true, ETag: etag, LastModified: lastMod}, nil
-		}
-		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		case resp.StatusCode == http.StatusOK:
+			if len(body) > MaxSkillBytes {
+				return FetchResult{}, fmt.Errorf("GET %s: larger than %d bytes; refusing", rawURL, MaxSkillBytes)
+			}
+			if strings.TrimSpace(string(body)) == "" {
+				return FetchResult{}, fmt.Errorf("GET %s: empty body; refusing", rawURL)
+			}
+			if ct := strings.ToLower(resp.Header.Get("Content-Type")); strings.HasPrefix(ct, "text/html") {
+				return FetchResult{}, fmt.Errorf("GET %s returned an HTML page, not markdown (use the raw file URL)", rawURL)
+			}
 			txt := string(body)
 			return FetchResult{
 				Content:      txt,
@@ -92,7 +136,6 @@ func Fetch(ctx context.Context, client *http.Client, rawURL, etag, lastMod strin
 		if resp.StatusCode < 500 && resp.StatusCode != 429 && resp.StatusCode != 408 {
 			return FetchResult{}, lastErr
 		}
-		time.Sleep(time.Duration(300<<attempt) * time.Millisecond)
 	}
 	return FetchResult{}, lastErr
 }
@@ -116,22 +159,86 @@ func LoadLockfile(path string) (*Lockfile, error) {
 }
 
 func SaveLockfile(path string, lf *Lockfile) error {
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		return err
-	}
 	raw, err := json.MarshalIndent(lf, "", "  ")
 	if err != nil {
 		return err
 	}
-	raw = append(raw, '\n')
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, raw, 0o644); err != nil {
+	return WriteAtomic(path, append(raw, '\n'))
+}
+
+// WriteAtomic writes data to a unique temporary file next to path and renames
+// it into place, so a reader never sees a partial file. An existing file's
+// permissions are kept.
+func WriteAtomic(path string, data []byte) error {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
-	return os.Rename(tmp, path)
+	mode := os.FileMode(0o644)
+	if fi, err := os.Stat(path); err == nil {
+		mode = fi.Mode().Perm()
+	}
+	f, err := os.CreateTemp(dir, "."+filepath.Base(path)+".*.tmp")
+	if err != nil {
+		return err
+	}
+	tmp := f.Name()
+	_, werr := f.Write(data)
+	if werr == nil {
+		werr = f.Chmod(mode)
+	}
+	if werr == nil {
+		werr = f.Sync()
+	}
+	if cerr := f.Close(); werr == nil {
+		werr = cerr
+	}
+	if werr != nil {
+		os.Remove(tmp)
+		return werr
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		os.Remove(tmp)
+		return err
+	}
+	return nil
+}
+
+// LockLockfile takes an exclusive, cross-process lock on the lockfile for a
+// read-modify-write and returns its release. A lock older than a minute is
+// treated as left behind by a crashed run.
+func LockLockfile(path string) (func(), error) {
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return nil, err
+	}
+	lock := path + ".lock"
+	deadline := time.Now().Add(30 * time.Second)
+	for {
+		f, err := os.OpenFile(lock, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
+		if err == nil {
+			f.Close()
+			return func() { os.Remove(lock) }, nil
+		}
+		if !os.IsExist(err) {
+			return nil, err
+		}
+		if fi, serr := os.Stat(lock); serr == nil && time.Since(fi.ModTime()) > time.Minute {
+			os.Remove(lock)
+			continue
+		}
+		if time.Now().After(deadline) {
+			return nil, fmt.Errorf("lockfile %s is locked by another sklint run (remove %s if none is running)", path, lock)
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
 }
 
 func ExpandPath(p string) string {
+	if p == "~" {
+		if home, err := os.UserHomeDir(); err == nil {
+			return home
+		}
+	}
 	if strings.HasPrefix(p, "~/") {
 		if home, err := os.UserHomeDir(); err == nil {
 			return filepath.Join(home, p[2:])

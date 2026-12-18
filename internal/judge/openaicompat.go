@@ -111,23 +111,24 @@ func (j *OpenAICompatJudge) Evaluate(ctx context.Context, b markdown.Block, qs [
 	if err := json.Unmarshal([]byte(content), &parsed); err != nil {
 		return Result{}, fmt.Errorf("%s failed parsing structured output %q: %w", j.provider, content, err)
 	}
-	scores := make(map[string]float64, len(qs))
+	got := make(map[string]*float64, len(qs))
 	for _, q := range qs {
+		var p float64
 		switch v := parsed[q.ID].(type) {
 		case float64:
-			if v < 0 {
-				v = 0
-			} else if v > 1 {
-				v = 1
-			}
-			scores[q.ID] = v
+			p = v
 		case bool:
 			if v {
-				scores[q.ID] = 1.0
-			} else {
-				scores[q.ID] = 0.0
+				p = 1
 			}
+		default:
+			continue // missing or wrong type: completeScores refuses it
 		}
+		got[q.ID] = &p
+	}
+	scores, err := completeScores(j.provider, qs, got)
+	if err != nil {
+		return Result{}, err
 	}
 	mod := resp.Model
 	if mod == "" {

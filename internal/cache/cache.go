@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 
@@ -28,6 +29,11 @@ type Store struct {
 
 func DefaultDir() string {
 	if d := os.Getenv("SKLINT_CACHE_DIR"); d != "" {
+		if strings.HasPrefix(d, "~/") {
+			if home, err := os.UserHomeDir(); err == nil {
+				d = filepath.Join(home, d[2:])
+			}
+		}
 		return d
 	}
 	base, err := os.UserCacheDir()
@@ -109,9 +115,15 @@ func (s *Store) Put(provider, model, key string, e Entry) {
 	if err != nil {
 		return
 	}
-	tmp := p + ".tmp"
-	if err := os.WriteFile(tmp, raw, 0o644); err == nil {
-		_ = os.Rename(tmp, p)
+	f, err := os.CreateTemp(filepath.Dir(p), ".entry.*.tmp")
+	if err != nil {
+		return
+	}
+	_, werr := f.Write(raw)
+	if cerr := f.Close(); werr == nil && cerr == nil {
+		_ = os.Rename(f.Name(), p)
+	} else {
+		_ = os.Remove(f.Name())
 	}
 }
 
@@ -119,8 +131,26 @@ func (s *Store) Clear() error {
 	s.mu.Lock()
 	s.mem = make(map[string]Entry)
 	s.mu.Unlock()
-	return os.RemoveAll(s.dir)
+	// Only sklint's own entries: version directories (v1, v2, ...) under the
+	// cache root. Never the root itself, which a user may share with other tools.
+	ents, err := os.ReadDir(s.dir)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	for _, e := range ents {
+		if e.IsDir() && versionDirRe.MatchString(e.Name()) {
+			if err := os.RemoveAll(filepath.Join(s.dir, e.Name())); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
+
+var versionDirRe = regexp.MustCompile(`^v\d+$`)
 
 // Singleflight deduplicates concurrent identical block evaluations in the same run.
 type flight struct {

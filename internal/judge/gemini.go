@@ -79,9 +79,13 @@ func (j *GeminiJudge) Evaluate(ctx context.Context, b markdown.Block, qs []circu
 	if err := json.Unmarshal(raw, &parsed); err != nil {
 		return Result{}, fmt.Errorf("gemini invalid JSON response: %w", err)
 	}
-	scores := make(map[string]float64, len(qs))
-	for _, q := range qs {
-		scores[q.ID] = parsed.Answers[q.ID].Noul
+	got := make(map[string]*float64, len(parsed.Answers))
+	for id, a := range parsed.Answers {
+		got[id] = a.Noul
+	}
+	scores, err := completeScores(j.provider, qs, got)
+	if err != nil {
+		return Result{}, err
 	}
 	mod := parsed.Model
 	if mod == "" {

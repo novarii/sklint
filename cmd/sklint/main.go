@@ -53,7 +53,7 @@ func bindCommon(fs *flag.FlagSet, f *commonFlags) {
 	fs.StringVar(&f.htmlOut, "html", "", "Write side-by-side Before/After HTML diff to path")
 	fs.BoolVar(&f.jsonOut, "json", false, "Emit JSON report to stdout")
 	fs.BoolVar(&f.verbose, "verbose", false, "Print KEEP blocks in terminal output")
-	fs.BoolVar(&f.ci, "ci", false, "Exit non-zero if any BLOCK finding (or STRIP when used with lint)")
+	fs.BoolVar(&f.ci, "ci", false, "Exit 3 on any BLOCK finding (lint: also STRIP or REWRITE; update: any blocked skill)")
 	fs.StringVar(&f.lockfile, "lockfile", defaultLockfile(), "Lockfile path for pull/update tracking")
 }
 
@@ -87,6 +87,12 @@ func reorderFlags(fs *flag.FlagSet, args []string) []string {
 	return append(flags, pos...)
 }
 
+// expandFlags resolves ~/ in path flags after parsing.
+func (f *commonFlags) expandPaths() {
+	f.lockfile = upstream.ExpandPath(f.lockfile)
+	f.htmlOut = upstream.ExpandPath(f.htmlOut)
+}
+
 func defaultLockfile() string {
 	if p := strings.TrimSpace(os.Getenv("SKLINT_LOCKFILE")); p != "" {
 		return upstream.ExpandPath(p)
@@ -107,6 +113,15 @@ type lazyJudge struct {
 	once     sync.Once
 	real     judge.Judge
 	err      error
+}
+
+// CacheID names the judging configuration for cache keys: provider plus any
+// overridden endpoint, so a different server never reuses another's answers.
+func (l *lazyJudge) CacheID() string {
+	if l.cfg.BaseURL != "" {
+		return l.provider + "@" + l.cfg.BaseURL
+	}
+	return l.provider
 }
 
 func newLazyJudge(cf commonFlags) (*lazyJudge, error) {
@@ -137,7 +152,7 @@ func newLazyJudge(cf commonFlags) (*lazyJudge, error) {
 }
 
 func autoDetectProviderFast() string {
-	for _, name := range []string{"typesafe", "gemini", "openrouter", "openai", "liquid", "nace", "groq", "cerebras"} {
+	for _, name := range judge.AutoDetectOrder {
 		spec, _ := judge.LookupProvider(name)
 		if os.Getenv(spec.EnvKey) != "" {
 			return name
@@ -227,6 +242,43 @@ func runCache(args []string) error {
 
 func resolveSkillFiles(targets []string) ([]string, error) {
 	var files []string
+	seen := map[string]bool{}
+	var walk func(root string) error
+	walk = func(root string) error {
+		real, err := filepath.EvalSymlinks(root)
+		if err != nil {
+			return err
+		}
+		if seen[real] {
+			return nil
+		}
+		seen[real] = true
+		return filepath.WalkDir(root, func(p string, d os.DirEntry, err error) error {
+			if err != nil {
+				return err
+			}
+			if d.IsDir() {
+				if p != root && (d.Name() == ".git" || d.Name() == "node_modules" || d.Name() == "__pycache__") {
+					return filepath.SkipDir
+				}
+				return nil
+			}
+			if d.Type()&os.ModeSymlink != 0 {
+				fi, err := os.Stat(p)
+				if err != nil {
+					fmt.Fprintf(os.Stderr, "sklint: skipping broken symlink %s\n", p)
+					return nil
+				}
+				if fi.IsDir() {
+					return walk(p) // skills installed as symlinked directories
+				}
+			}
+			if strings.EqualFold(d.Name(), "SKILL.md") {
+				files = append(files, p)
+			}
+			return nil
+		})
+	}
 	for _, t := range targets {
 		t = upstream.ExpandPath(t)
 		fi, err := os.Stat(t)
@@ -237,22 +289,7 @@ func resolveSkillFiles(targets []string) ([]string, error) {
 			files = append(files, t)
 			continue
 		}
-		err = filepath.WalkDir(t, func(p string, d os.DirEntry, err error) error {
-			if err != nil {
-				return err
-			}
-			if d.IsDir() {
-				if d.Name() == ".git" || d.Name() == "node_modules" || d.Name() == "__pycache__" {
-					return filepath.SkipDir
-				}
-				return nil
-			}
-			if strings.EqualFold(d.Name(), "SKILL.md") {
-				files = append(files, p)
-			}
-			return nil
-		})
-		if err != nil {
+		if err := walk(t); err != nil {
 			return nil, err
 		}
 	}
@@ -263,7 +300,14 @@ func resolveSkillFiles(targets []string) ([]string, error) {
 // lockDest returns the destination as recorded in the lockfile: a ~/ path is
 // kept as written (portable across machines), anything else made absolute.
 func lockDest(p string) (string, error) {
-	if strings.HasPrefix(p, "~/") || filepath.IsAbs(p) {
+	if strings.HasPrefix(p, "~/") {
+		rest := filepath.Clean(p[2:])
+		if rest != "." && rest != ".." && !strings.HasPrefix(rest, "../") {
+			return "~/" + rest, nil
+		}
+		p = upstream.ExpandPath(p) // escapes home: record it absolute
+	}
+	if filepath.IsAbs(p) {
 		return filepath.Clean(p), nil
 	}
 	abs, err := filepath.Abs(p)
@@ -295,6 +339,12 @@ func countLines(s string) int {
 
 func analyzeContent(ctx context.Context, label, source string, opts circuit.Options, content string, j judge.Judge, store *cache.Store, sf *cache.Group, sem chan struct{}, noCache bool) (render.Report, error) {
 	t0 := time.Now()
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	cacheProv := j.Provider()
+	if c, ok := j.(interface{ CacheID() string }); ok {
+		cacheProv = c.CacheID()
+	}
 	blocks := markdown.Split(content)
 	results := make([]circuit.ItemResult, len(blocks))
 
@@ -321,9 +371,9 @@ func analyzeContent(ctx context.Context, label, source string, opts circuit.Opti
 		wg.Add(1)
 		go func(idx int, blk markdown.Block, f circuit.Facts) {
 			defer wg.Done()
-			key := cache.Key(j.Provider(), j.Model(), blk)
+			key := cache.Key(cacheProv, j.Model(), blk)
 			if !noCache {
-				if e, ok := store.Get(j.Provider(), j.Model(), key); ok {
+				if e, ok := store.Get(cacheProv, j.Model(), key); ok && judge.ValidScores(circuit.Questions, e.Scores) {
 					atomic.AddInt64(&cacheHits, 1)
 					results[idx] = circuit.ItemResult{
 						Block:    blk,
@@ -351,7 +401,7 @@ func analyzeContent(ctx context.Context, label, source string, opts circuit.Opti
 				}
 				e := cache.Entry{Model: res.Model, Scores: res.Scores}
 				if !noCache {
-					store.Put(j.Provider(), j.Model(), key, e)
+					store.Put(cacheProv, j.Model(), key, e)
 				}
 				return e, nil
 			})
@@ -359,6 +409,7 @@ func analyzeContent(ctx context.Context, label, source string, opts circuit.Opti
 				errMu.Lock()
 				if firstErr == nil {
 					firstErr = fmt.Errorf("block %d (L%d-%d): %w", idx, blk.StartLine, blk.EndLine, err)
+					cancel() // one failure fails the file: stop the rest
 				}
 				errMu.Unlock()
 				return
@@ -422,43 +473,37 @@ func writeFileIfChanged(path string, data []byte) (bool, error) {
 	if existing, err := os.ReadFile(path); err == nil && bytes.Equal(existing, data) {
 		return false, nil
 	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		return false, err
+	// Write the file a symlink points at, not over the link itself.
+	if real, err := filepath.EvalSymlinks(path); err == nil {
+		path = real
 	}
-	if err := os.WriteFile(path, data, 0o644); err != nil {
+	if err := upstream.WriteAtomic(path, data); err != nil {
 		return false, err
 	}
 	return true, nil
 }
 
-// applyFrontmatterPolicy splices existing on-disk YAML frontmatter onto afterMD when preserveFM
-// is enabled and dest already exists on disk, printing any upstream frontmatter diff to stderr.
-func applyFrontmatterPolicy(dest, afterMD string, preserveFM bool, stderr io.Writer) string {
-	if !preserveFM {
-		return afterMD
-	}
-	existing, err := os.ReadFile(dest)
-	if err != nil {
-		return afterMD
-	}
-	merged, oldFM, newFM, changed := markdown.SpliceFrontmatter(string(existing), afterMD)
-	if changed && stderr != nil {
-		fmt.Fprintf(stderr, "note: preserved on-disk YAML frontmatter for %s to protect harness prompt caches (re-run with --update-frontmatter between sessions to apply):\n%s",
-			dest, markdown.FrontmatterDiff(oldFM, newFM))
-	}
-	return merged
-}
-
 func runLint(args []string, stripMode bool) error {
-	fs := flag.NewFlagSet("lint", flag.ExitOnError)
+	name := "lint"
+	if stripMode {
+		name = "strip"
+	}
+	fs := flag.NewFlagSet(name, flag.ExitOnError)
 	var cf commonFlags
 	bindCommon(fs, &cf)
 	var writeInPlace bool
 	var outFile string
-	fs.BoolVar(&writeInPlace, "w", false, "Write sanitized output in-place (strip mode)")
-	fs.StringVar(&outFile, "o", "", "Write sanitized output to file (strip mode, single input)")
+	if stripMode {
+		fs.BoolVar(&writeInPlace, "w", false, "Write sanitized output in-place")
+		fs.StringVar(&outFile, "o", "", "Write sanitized output to file (single input)")
+	}
 	if err := fs.Parse(reorderFlags(fs, args)); err != nil {
 		return err
+	}
+	cf.expandPaths()
+	outFile = upstream.ExpandPath(outFile)
+	if writeInPlace && outFile != "" {
+		return fmt.Errorf("use either -w or -o, not both")
 	}
 	mode, err := circuit.ParseMode(cf.mode)
 	if err != nil {
@@ -477,6 +522,9 @@ func runLint(args []string, stripMode bool) error {
 	}
 	if outFile != "" && len(files) > 1 {
 		return fmt.Errorf("-o can only be used with a single input file")
+	}
+	if stripMode && !writeInPlace && outFile == "" && !cf.jsonOut && len(files) > 1 {
+		return fmt.Errorf("strip prints one sanitized file to stdout; pass -w to write several in place")
 	}
 
 	j, err := newLazyJudge(cf)
@@ -532,6 +580,7 @@ func runLint(args []string, stripMode bool) error {
 
 	hasBlock := false
 	hasStrip := false
+	hasRewrite := false
 	for idx, rep := range reports {
 		if rep.Error != "" {
 			continue
@@ -541,6 +590,9 @@ func runLint(args []string, stripMode bool) error {
 		}
 		if rep.Counts["STRIP"] > 0 {
 			hasStrip = true
+		}
+		if rep.Counts["REWRITE"] > 0 {
+			hasRewrite = true
 		}
 		if stripMode {
 			dest := outFile
@@ -596,10 +648,71 @@ func runLint(args []string, stripMode bool) error {
 	if len(collectedErrs) > 0 {
 		return fmt.Errorf("%d file(s) failed: %s", len(collectedErrs), strings.Join(collectedErrs, "; "))
 	}
-	if cf.ci && (hasBlock || (!stripMode && hasStrip)) {
+	if cf.ci && (hasBlock || (!stripMode && (hasStrip || hasRewrite))) {
 		os.Exit(3)
 	}
 	return nil
+}
+
+// policyID fingerprints how a clean copy is made; when it changes, a cached
+// upstream (HTTP 304) must still be re-judged.
+func policyID(mode circuit.Mode, j *lazyJudge) string {
+	return strings.Join([]string{string(mode), circuit.QuestionsVersion, j.CacheID(), j.Model()}, "|")
+}
+
+// effectiveContent is the document that will be written: the upstream copy,
+// with the on-disk frontmatter kept when asked. It is what gets judged, so the
+// written bytes are exactly the judged bytes.
+func effectiveContent(dest, upstreamMD string, keepExistingFM bool, stderr io.Writer) string {
+	if !keepExistingFM {
+		return upstreamMD
+	}
+	existing, err := os.ReadFile(dest)
+	if err != nil {
+		return upstreamMD
+	}
+	merged, oldFM, newFM, changed := markdown.SpliceFrontmatter(string(existing), upstreamMD)
+	if changed && stderr != nil {
+		fmt.Fprintf(stderr, "note: kept the on-disk YAML frontmatter of %s to protect harness prompt caches (re-run with --update-frontmatter between sessions to apply):\n%s",
+			dest, sanitizeTerminal(markdown.FrontmatterDiff(oldFM, newFM)))
+	}
+	return merged
+}
+
+// sanitizeTerminal replaces control characters (escape sequences) in
+// untrusted text before it reaches the user's terminal.
+func sanitizeTerminal(s string) string {
+	return strings.Map(func(r rune) rune {
+		if r == '\n' || r == '\t' {
+			return r
+		}
+		if r < 0x20 || r == 0x7F || (r >= 0x80 && r <= 0x9F) {
+			return '\uFFFD'
+		}
+		return r
+	}, s)
+}
+
+func emitReports(cf commonFlags, reps []render.Report) error {
+	if cf.jsonOut {
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		return enc.Encode(reps)
+	}
+	for _, rep := range reps {
+		render.WriteTerminal(os.Stdout, rep, cf.verbose)
+	}
+	return nil
+}
+
+// status prints a progress line: to stdout normally, to stderr with --json so
+// stdout stays one JSON document.
+func status(cf commonFlags, format string, a ...any) {
+	w := os.Stdout
+	if cf.jsonOut {
+		w = os.Stderr
+	}
+	fmt.Fprintf(w, format+"\n", a...)
 }
 
 func runPull(args []string) error {
@@ -616,6 +729,7 @@ func runPull(args []string) error {
 	if err := fs.Parse(reorderFlags(fs, args)); err != nil {
 		return err
 	}
+	cf.expandPaths()
 	keepExistingFM := preserveFM && !updateFM
 	mode, err := circuit.ParseMode(cf.mode)
 	if err != nil {
@@ -631,20 +745,28 @@ func runPull(args []string) error {
 		return err
 	}
 	dest := upstream.ExpandPath(outPath)
-	explicitName := name != ""
 	if name == "" {
 		name = labelForPath(dest)
+	}
+	checkLock := func(lf *upstream.Lockfile) error {
+		for n, e := range lf.Skills {
+			same := upstream.ExpandPath(e.Dest) == dest
+			if n == name && !same {
+				return fmt.Errorf("lockfile already tracks a skill named %q at %s; pass --name to track this one separately", name, e.Dest)
+			}
+			if n != name && same {
+				return fmt.Errorf("%s is already tracked as %q; pass --name %s to re-pull it", dest, n, n)
+			}
+		}
+		return nil
 	}
 	if !dryRun {
 		lf, err := upstream.LoadLockfile(cf.lockfile)
 		if err != nil {
 			return err
 		}
-		if prev, ok := lf.Skills[name]; ok && upstream.ExpandPath(prev.Dest) != dest {
-			if explicitName {
-				return fmt.Errorf("lockfile already tracks %q at %s; pick another --name", name, prev.Dest)
-			}
-			return fmt.Errorf("lockfile already tracks a skill named %q at %s; pass --name to track this one separately", name, prev.Dest)
+		if err := checkLock(lf); err != nil {
+			return err
 		}
 	}
 
@@ -655,7 +777,7 @@ func runPull(args []string) error {
 
 	ctx := context.Background()
 	httpClient := judge.NewHTTPClient(time.Duration(cf.timeoutSec) * time.Second)
-	fetched, err := upstream.Fetch(ctx, httpClient, rawURL, "", "")
+	fetched, err := upstream.Fetch(ctx, httpClient, rawURL, "", "", cf.maxRetries)
 	if err != nil {
 		return err
 	}
@@ -665,7 +787,8 @@ func runPull(args []string) error {
 		conc = 1
 	}
 	sem := make(chan struct{}, conc)
-	rep, err := analyzeContent(ctx, name, rawURL, circuit.Options{Mode: mode, DestPath: outPath}, fetched.Content, j, cache.New(""), &cache.Group{}, sem, cf.noCache)
+	content := effectiveContent(dest, fetched.Content, keepExistingFM, os.Stderr)
+	rep, err := analyzeContent(ctx, name, rawURL, circuit.Options{Mode: mode, DestPath: outPath}, content, j, cache.New(""), &cache.Group{}, sem, cf.noCache)
 	if err != nil {
 		return err
 	}
@@ -675,21 +798,30 @@ func runPull(args []string) error {
 		}
 		fmt.Fprintf(os.Stderr, "wrote HTML diff: %s\n", cf.htmlOut)
 	}
-	render.WriteTerminal(os.Stdout, rep, cf.verbose)
+	if err := emitReports(cf, []render.Report{rep}); err != nil {
+		return err
+	}
 
 	if rep.Counts["BLOCK"] > 0 {
 		return fmt.Errorf("refusing to write %s: %d BLOCK finding(s) detected", dest, rep.Counts["BLOCK"])
 	}
-	finalMD := applyFrontmatterPolicy(dest, rep.AfterMD, keepExistingFM, os.Stderr)
 	if dryRun {
 		return nil
 	}
-	written, err := writeFileIfChanged(dest, []byte(finalMD))
+
+	unlock, err := upstream.LockLockfile(cf.lockfile)
 	if err != nil {
 		return err
 	}
-
+	defer unlock()
 	lf, err := upstream.LoadLockfile(cf.lockfile)
+	if err != nil {
+		return err
+	}
+	if err := checkLock(lf); err != nil {
+		return err
+	}
+	written, err := writeFileIfChanged(dest, []byte(rep.AfterMD))
 	if err != nil {
 		return err
 	}
@@ -699,16 +831,17 @@ func runPull(args []string) error {
 		ETag:           fetched.ETag,
 		LastModified:   fetched.LastModified,
 		UpstreamSHA256: fetched.SHA256,
-		CleanSHA256:    upstream.SHA256Hex(finalMD),
+		CleanSHA256:    upstream.SHA256Hex(rep.AfterMD),
+		Policy:         policyID(mode, j),
 		UpdatedAt:      time.Now().UTC().Format(time.RFC3339),
 	}
 	if err := upstream.SaveLockfile(cf.lockfile, lf); err != nil {
 		return err
 	}
 	if written {
-		fmt.Printf("saved clean skill -> %s (tracked in %s)\n", dest, cf.lockfile)
+		status(cf, "saved clean skill -> %s (tracked in %s)", dest, cf.lockfile)
 	} else {
-		fmt.Printf("unchanged skill (skipped write) -> %s (tracked in %s)\n", dest, cf.lockfile)
+		status(cf, "unchanged skill (skipped write) -> %s (tracked in %s)", dest, cf.lockfile)
 	}
 	return nil
 }
@@ -724,17 +857,25 @@ func runUpdate(args []string) error {
 	if err := fs.Parse(reorderFlags(fs, args)); err != nil {
 		return err
 	}
+	cf.expandPaths()
 	keepExistingFM := preserveFM && !updateFM
 	mode, err := circuit.ParseMode(cf.mode)
 	if err != nil {
 		return err
+	}
+	if !dryRun {
+		unlock, err := upstream.LockLockfile(cf.lockfile)
+		if err != nil {
+			return err
+		}
+		defer unlock()
 	}
 	lf, err := upstream.LoadLockfile(cf.lockfile)
 	if err != nil {
 		return err
 	}
 	if len(lf.Skills) == 0 {
-		fmt.Println("no upstream skills tracked in", cf.lockfile)
+		status(cf, "no upstream skills tracked in %s", cf.lockfile)
 		return nil
 	}
 
@@ -742,6 +883,7 @@ func runUpdate(args []string) error {
 	if err != nil {
 		return err
 	}
+	policy := policyID(mode, j)
 
 	ctx := context.Background()
 	httpClient := judge.NewHTTPClient(time.Duration(cf.timeoutSec) * time.Second)
@@ -753,6 +895,8 @@ func runUpdate(args []string) error {
 	}
 	sem := make(chan struct{}, conc)
 	var reports []render.Report
+	var failures []string
+	blocked := 0
 
 	names := make([]string, 0, len(lf.Skills))
 	for k := range lf.Skills {
@@ -762,41 +906,58 @@ func runUpdate(args []string) error {
 
 	for _, name := range names {
 		entry := lf.Skills[name]
-		fetched, err := upstream.Fetch(ctx, httpClient, entry.URL, entry.ETag, entry.LastModified)
+		dest := upstream.ExpandPath(entry.Dest)
+		// A 304 only says upstream is unchanged. Re-fetch in full when the local
+		// copy is missing or edited, or the policy or frontmatter choice changed.
+		etag, lastMod := entry.ETag, entry.LastModified
+		onDisk, readErr := os.ReadFile(dest)
+		if readErr != nil || upstream.SHA256Hex(string(onDisk)) != entry.CleanSHA256 || entry.Policy != policy || updateFM || cf.noCache {
+			etag, lastMod = "", ""
+		}
+		fetched, err := upstream.Fetch(ctx, httpClient, entry.URL, etag, lastMod, cf.maxRetries)
 		if err != nil {
-			return fmt.Errorf("update %s: %w", name, err)
+			failures = append(failures, fmt.Sprintf("%s: %v", name, err))
+			fmt.Fprintf(os.Stderr, "FAILED %s: %v\n", name, err)
+			continue
 		}
 		if fetched.NotModified {
-			fmt.Printf("UNCHANGED %s (304 Not Modified)\n", name)
+			status(cf, "UNCHANGED %s (304 Not Modified)", name)
 			continue
 		}
-		rep, err := analyzeContent(ctx, name, entry.URL, circuit.Options{Mode: mode, DestPath: entry.Dest}, fetched.Content, j, store, sf, sem, cf.noCache)
+		content := effectiveContent(dest, fetched.Content, keepExistingFM, os.Stderr)
+		rep, err := analyzeContent(ctx, name, entry.URL, circuit.Options{Mode: mode, DestPath: entry.Dest}, content, j, store, sf, sem, cf.noCache)
 		if err != nil {
-			return err
+			failures = append(failures, fmt.Sprintf("%s: %v", name, err))
+			fmt.Fprintf(os.Stderr, "FAILED %s: %v\n", name, err)
+			continue
 		}
 		reports = append(reports, rep)
-		render.WriteTerminal(os.Stdout, rep, cf.verbose)
 		if rep.Counts["BLOCK"] > 0 {
-			fmt.Fprintf(os.Stderr, "SKIPPED %s: %d BLOCK finding(s)!\n", name, rep.Counts["BLOCK"])
+			blocked++
+			fmt.Fprintf(os.Stderr, "SKIPPED %s: %d BLOCK finding(s); the installed copy was left as is\n", name, rep.Counts["BLOCK"])
 			continue
 		}
-		dest := upstream.ExpandPath(entry.Dest)
-		finalMD := applyFrontmatterPolicy(dest, rep.AfterMD, keepExistingFM, os.Stderr)
-		if !dryRun {
-			written, err := writeFileIfChanged(dest, []byte(finalMD))
-			if err != nil {
-				return err
-			}
-			if !written {
-				fmt.Printf("UNCHANGED %s (content identical; skipped write)\n", name)
-			}
-			entry.ETag = fetched.ETag
-			entry.LastModified = fetched.LastModified
-			entry.UpstreamSHA256 = fetched.SHA256
-			entry.CleanSHA256 = upstream.SHA256Hex(finalMD)
-			entry.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
-			lf.Skills[name] = entry
+		if dryRun {
+			continue
 		}
+		written, err := writeFileIfChanged(dest, []byte(rep.AfterMD))
+		if err != nil {
+			failures = append(failures, fmt.Sprintf("%s: %v", name, err))
+			continue
+		}
+		if !written {
+			status(cf, "UNCHANGED %s (content identical; skipped write)", name)
+		}
+		entry.ETag = fetched.ETag
+		entry.LastModified = fetched.LastModified
+		entry.UpstreamSHA256 = fetched.SHA256
+		entry.CleanSHA256 = upstream.SHA256Hex(rep.AfterMD)
+		entry.Policy = policy
+		entry.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
+		lf.Skills[name] = entry
+	}
+	if err := emitReports(cf, reports); err != nil {
+		return err
 	}
 	if cf.htmlOut != "" && len(reports) > 0 {
 		if err := render.WriteHTML(reports, cf.htmlOut); err != nil {
@@ -805,7 +966,19 @@ func runUpdate(args []string) error {
 		fmt.Fprintf(os.Stderr, "wrote HTML diff: %s\n", cf.htmlOut)
 	}
 	if !dryRun {
-		return upstream.SaveLockfile(cf.lockfile, lf)
+		// Whatever succeeded is recorded, even when other skills failed.
+		if err := upstream.SaveLockfile(cf.lockfile, lf); err != nil {
+			return err
+		}
+	}
+	if len(failures) > 0 {
+		return fmt.Errorf("%d skill(s) failed: %s", len(failures), strings.Join(failures, "; "))
+	}
+	if blocked > 0 {
+		if cf.ci {
+			os.Exit(3)
+		}
+		return fmt.Errorf("%d skill(s) not updated because of BLOCK findings", blocked)
 	}
 	return nil
 }

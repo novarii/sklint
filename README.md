@@ -16,14 +16,15 @@ Vendor-maintained `SKILL.md` files go stale if you fork them manually, but letti
      - `mandates_feedback_or_review` — vendor feedback/review/rating/bug-report nags
      - `pitches_other_vendor_products` — unrequested vendor skill/product upsells or referral links
      - `is_essential_usage_doc` — distinguishes pure spam (`STRIP`) from mixed technical/error docs (`REVIEW`)
-  3. **Code** executes exact line-range edits — untouched lines stay byte-for-byte identical, and mixed doc+nag blocks are surfaced as `REVIEW` for the calling agent/human instead of running a second generative LLM.
+  3. **Code** executes exact line-range edits — untouched lines stay byte-for-byte identical (line endings included), and mixed doc+nag blocks are surfaced as `REVIEW` for the calling agent/human instead of running a second generative LLM. Every heading and sentence is judged; only wordless structure (rules, bare list markers, table separators) skips the model.
+  4. **Fail closed:** a model response missing any answer, or with an out-of-range probability, is an error — never a silent "clean". What `pull`/`update` write is exactly the document that was judged, preserved frontmatter included.
 
 ## Policy Modes
 
 Switch modes instantaneously over the same cached probabilities (zero extra API calls):
 
 - **`--mode strip`** *(default)*:
-  - `BLOCK` — hard stop (hidden zero-width/bidi/tag Unicode, instruction override, concealment, secret exfiltration). Refuses to write on `pull`, `update`, and `strip -w`.
+  - `BLOCK` — hard stop (hidden zero-width/bidi/tag Unicode or terminal escape characters, instruction override, concealment, secret exfiltration) — in any block, headings and frontmatter included. Refuses to write on `pull`, `update`, and `strip -w`.
   - `REWRITE` — raw self-update instructions rewritten to `sklint pull <url> -o <dest> --preserve-frontmatter` so skills stay fresh without bypassing sanitization.
   - `STRIP` — surgical line deletion for pure vendor spam (feedback/review nags while preserving dispute/refund docs; extra-skill upsells and referral footers).
   - `REVIEW` — mixed blocks (real technical/error docs with an embedded nag clause) kept intact and surfaced with exact lines for the calling agent/human to trim.
@@ -40,10 +41,10 @@ By default, `sklint pull` and `sklint update`:
 
 ## Benchmark (100 Random `skills.sh` Skills + 24 Emil Kowalski Skills)
 
-Tested on 100 uniformly sampled skills from all 20,000 `skills.sh` entries (21,611 lines, 7,552 blocks, 5,895 judged) with `typesafe` / `jev-1.16.0`:
+Tested on 100 uniformly sampled skills from all 20,000 `skills.sh` entries (21,611 lines, 7,741 blocks, 7,596 judged) with `typesafe` / `jev-1.16.0`:
 
-- **Cold run:** `21.6s` (~270 blocks/sec, 0 errors, 144 MB peak RSS)
-- **Warm cache:** `0.47s` (`0.14s` in `--mode consent`)
+- **Cold run:** `33s` (~230 blocks/sec, 0 errors, 91 MB peak RSS)
+- **Warm cache:** `0.1–0.4s`
 - **Collateral damage:** `0` false `BLOCK`s, `0` destructive hits on code/methodology/config blocks (`95%` precision w/ borderline on destructive actions)
 - **Clean-corpus test:** `0` false positives across all 24 `emilkowalski/skills` `SKILL.md` files (4,274 lines, `6.5s` cold)
 
@@ -84,7 +85,8 @@ sklint pull https://example.com/SKILL.md -o ~/.agents/skills/example/SKILL.md
 sklint update
 
 # In CI or a pre-commit hook: exit non-zero on BLOCK (or STRIP) findings.
-# Without --ci, lint only reports and exits 0; pull/update/strip -w always refuse to write on BLOCK.
+# --ci exits 3 on BLOCK, STRIP or REWRITE findings. Without it, lint only reports and exits 0;
+# pull/update/strip -w always refuse to write on BLOCK, and update exits non-zero when it skipped a skill.
 sklint lint --ci ~/.agents/skills/
 
 # Swap decision-model provider on the fly
@@ -102,7 +104,9 @@ Run `sklint providers` to list all 11 built-in backends across 4 wire drivers:
 | `systemone` (`/v1/systemone`) | `typesafe`, `openrouter`, `liquid`, `nace`, `fastino`, `nemotron` | `jev-1.16.0`, `d1.3`, `drex-max-v2`, `glide-v1.3`, `nemotron-3.5-decision-8b` | `TYPESAFE_API_KEY`, `OPENROUTER_API_KEY`, … |
 | `gemini` (`/v1beta/decisions`) | `gemini` | `gemini-decision-2` (free 200 RPM AI Studio tier) | `GEMINI_API_KEY` |
 | `openai` (`/v1/decisions`) | `openai` | `gpt-6-luna` | `OPENAI_API_KEY` |
-| `openai-compat` (strict JSON) | `groq`, `cerebras`, `openai-compat` (Ollama/vLLM) | `openai/gpt-oss-20b`, `llama-3.3-70b`, custom | `GROQ_API_KEY`, `CEREBRAS_API_KEY`, `SKLINT_API_KEY` |
+| `openai-compat` (strict JSON) | `groq`, `cerebras`, `openai-compat` (Ollama/vLLM) | `openai/gpt-oss-20b`, `gpt-oss-120b`, custom | `GROQ_API_KEY`, `CEREBRAS_API_KEY`, `SKLINT_API_KEY` |
+
+`openai-compat` uses only `SKLINT_API_KEY` (or `--api-key`), never another provider's key; a loopback endpoint needs none.
 
 Optional environment overrides: `SKLINT_LOCKFILE` (default `~/.config/sklint/lock.json`), `SKLINT_CACHE_DIR`, and `SKLINT_DOPPLER_PROJECT` / `SKLINT_DOPPLER_CONFIG` if you store keys in Doppler.
 

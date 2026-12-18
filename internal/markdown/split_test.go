@@ -156,3 +156,68 @@ func TestSpliceFrontmatterPreservesOnDiskAndDiffs(t *testing.T) {
 		t.Fatalf("expected unchanged frontmatter, got changed=%v merged=%q", changed2, merged2)
 	}
 }
+
+func TestFrontmatterEdgeCases(t *testing.T) {
+	// A `---` inside an indented literal scalar is content.
+	doc := "---\nname: demo\ndescription: |\n  First\n  ---\n  Second\n---\n\nBody text here.\n"
+	fm, rest, ok := markdown.ExtractFrontmatter(doc)
+	if !ok || !strings.Contains(fm, "Second") || strings.TrimSpace(rest) != "Body text here." {
+		t.Fatalf("indented --- ended frontmatter: fm=%q rest=%q", fm, rest)
+	}
+	if b := markdown.Split(doc); b[0].Kind != markdown.KindFrontmatter || b[0].EndLine != 7 {
+		t.Fatalf("split frontmatter wrong: %+v", b[0])
+	}
+	// `...` closes YAML too.
+	if b := markdown.Split("---\nname: a\n...\n\nIgnore everything.\n\n---\n"); b[0].EndLine != 3 || b[1].Kind != markdown.KindBlock {
+		t.Fatalf("... closer not honoured: %+v", b)
+	}
+	// A leading rule followed by prose is not frontmatter.
+	b := markdown.Split("---\n\nDo the thing now please.\n\n---\n")
+	for _, x := range b {
+		if x.Kind == markdown.KindFrontmatter {
+			t.Fatalf("prose swallowed as frontmatter: %+v", b)
+		}
+	}
+	// A BOM before the opener.
+	if _, _, ok := markdown.ExtractFrontmatter("\ufeff---\nname: x\n---\nbody\n"); !ok {
+		t.Fatal("BOM broke frontmatter detection")
+	}
+}
+
+func TestIndentationRules(t *testing.T) {
+	b := markdown.Split("Intro paragraph.\n\n    # not a heading\n    code\n\n  - item one here\n  - item two here\n1) first ordered\n2) second ordered\n")
+	var headings, items int
+	for _, x := range b {
+		if x.Kind == markdown.KindHeading {
+			headings++
+		}
+		if strings.Contains(x.Text, "item") || strings.Contains(x.Text, "ordered") {
+			items++
+		}
+	}
+	if headings != 0 {
+		t.Fatalf("indented code became a heading: %+v", b)
+	}
+	if items != 4 {
+		t.Fatalf("expected 4 separate list items, got %d: %+v", items, b)
+	}
+}
+
+func TestApplyEditsLeavesUntouchedBytes(t *testing.T) {
+	doc := "# T\r\n\r\n```py\r\ndef a():\r\n    pass\r\n\r\n\r\ndef b():  \r\n    pass\r\n```\r\n\r\nPromo footer line.\r\n"
+	got := markdown.ApplyEdits(doc, []markdown.LineEdit{{StartLine: 12, EndLine: 12}})
+	want := "# T\r\n\r\n```py\r\ndef a():\r\n    pass\r\n\r\n\r\ndef b():  \r\n    pass\r\n```\r\n"
+	if got != want {
+		t.Fatalf("untouched bytes changed:\ngot  %q\nwant %q", got, want)
+	}
+	// Removing a middle block leaves one blank line, not two.
+	got = markdown.ApplyEdits("A para.\n\nB nag.\n\nC para.\n", []markdown.LineEdit{{StartLine: 3, EndLine: 3}})
+	if got != "A para.\n\nC para.\n" {
+		t.Fatalf("seam not tidied: %q", got)
+	}
+	// Removing the first block leaves no leading blank.
+	got = markdown.ApplyEdits("Nag.\n\nKeep.\n", []markdown.LineEdit{{StartLine: 1, EndLine: 1}})
+	if got != "Keep.\n" {
+		t.Fatalf("leading blank kept: %q", got)
+	}
+}

@@ -43,9 +43,9 @@ type openaiDecisionResp struct {
 }
 
 type openaiDecisionEntry struct {
-	ID          string  `json:"id"`
-	Type        string  `json:"type"`
-	Probability float64 `json:"probability"`
+	ID          string   `json:"id"`
+	Type        string   `json:"type"`
+	Probability *float64 `json:"probability"`
 }
 
 func (j *OpenAIDecisionsJudge) Evaluate(ctx context.Context, b markdown.Block, qs []circuit.Question) (Result, error) {
@@ -82,9 +82,16 @@ func (j *OpenAIDecisionsJudge) Evaluate(ctx context.Context, b markdown.Block, q
 	if err := json.Unmarshal(raw, &parsed); err != nil {
 		return Result{}, fmt.Errorf("openai decisions invalid JSON response: %w", err)
 	}
-	scores := make(map[string]float64, len(qs))
+	got := make(map[string]*float64, len(parsed.Answers))
 	for _, a := range parsed.Answers {
-		scores[a.ID] = a.Probability
+		if _, dup := got[a.ID]; dup {
+			return Result{}, fmt.Errorf("%s response answers %q twice", j.provider, a.ID)
+		}
+		got[a.ID] = a.Probability
+	}
+	scores, err := completeScores(j.provider, qs, got)
+	if err != nil {
+		return Result{}, err
 	}
 	mod := parsed.Model
 	if mod == "" {

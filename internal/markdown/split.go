@@ -120,24 +120,46 @@ func ExtractMeta(frontmatter string) SkillMeta {
 	return meta
 }
 
-// ExtractFrontmatter splits a leading YAML frontmatter block (including its closing `---` line)
+var yamlLineRe = regexp.MustCompile(`^(?:[A-Za-z0-9_"'$][^:]*:(?:\s|$)|- |-$|#)`)
+
+// frontmatterEnd returns the index of the line closing a leading YAML
+// frontmatter block, or -1. Delimiters sit at column 0 (`---` opens; `---` or
+// `...` closes), so a `---` inside an indented scalar is content. Every
+// unindented line between must look like YAML, so a document that merely
+// starts with a `---` rule is not swallowed as frontmatter.
+func frontmatterEnd(lines []string) int {
+	if len(lines) < 2 || strings.TrimRight(strings.TrimPrefix(lines[0], "\ufeff"), " \t\r") != "---" {
+		return -1
+	}
+	for end := 1; end < len(lines); end++ {
+		l := strings.TrimRight(lines[end], " \t\r")
+		if l == "---" || l == "..." {
+			return end
+		}
+		if l == "" || strings.HasPrefix(l, " ") || strings.HasPrefix(l, "\t") {
+			continue
+		}
+		if !yamlLineRe.MatchString(l) {
+			return -1
+		}
+	}
+	return -1
+}
+
+// ExtractFrontmatter splits a leading YAML frontmatter block (including its closing line)
 // from the remainder of the document.
 func ExtractFrontmatter(content string) (fm string, rest string, ok bool) {
 	norm := strings.ReplaceAll(content, "\r\n", "\n")
 	lines := strings.Split(norm, "\n")
-	if len(lines) < 2 || strings.TrimSpace(lines[0]) != "---" {
+	end := frontmatterEnd(lines)
+	if end < 0 {
 		return "", content, false
 	}
-	for end := 1; end < len(lines); end++ {
-		if strings.TrimSpace(lines[end]) == "---" {
-			fm = strings.Join(lines[:end+1], "\n")
-			if end+1 < len(lines) {
-				rest = strings.Join(lines[end+1:], "\n")
-			}
-			return fm, rest, true
-		}
+	fm = strings.Join(lines[:end+1], "\n")
+	if end+1 < len(lines) {
+		rest = strings.Join(lines[end+1:], "\n")
 	}
-	return "", content, false
+	return fm, rest, true
 }
 
 // SpliceFrontmatter preserves the existing on-disk YAML frontmatter onto newContent's body.
@@ -222,9 +244,8 @@ func parseFence(line string) (ch byte, length int, info string, ok bool) {
 }
 
 var (
-	headingRe  = regexp.MustCompile(`^#{1,6}\s+`)
-	listItemRe = regexp.MustCompile(`^([-*+]\s+|\d+\.\s+)`)
-	multiNLRe  = regexp.MustCompile(`\n{3,}`)
+	headingRe  = regexp.MustCompile(`^ {0,3}#{1,6}(?:[ \t]|$)`)
+	listItemRe = regexp.MustCompile(`^ {0,3}(?:[-*+]|\d{1,9}[.)])[ \t]`)
 )
 
 // Split deterministically divides a SKILL.md document into frontmatter, headings,
@@ -239,12 +260,8 @@ func Split(content string) []Block {
 	var meta SkillMeta
 
 	// Optional YAML frontmatter
-	if n > 0 && strings.TrimSpace(lines[0]) == "---" {
-		end := 1
-		for end < n && strings.TrimSpace(lines[end]) != "---" {
-			end++
-		}
-		if end < n {
+	if end := frontmatterEnd(lines); end > 0 {
+		{
 			fmText := strings.Join(lines[0:end+1], "\n")
 			meta = ExtractMeta(fmText)
 			blocks = append(blocks, Block{
@@ -326,7 +343,7 @@ func Split(content string) []Block {
 			continue
 		}
 
-		if headingRe.MatchString(stripped) {
+		if headingRe.MatchString(line) {
 			flush(i)
 			heading = stripped
 			blocks = append(blocks, Block{
@@ -349,7 +366,7 @@ func Split(content string) []Block {
 			continue
 		}
 
-		if listItemRe.MatchString(line) {
+		if listItemRe.MatchString(line) && !(len(buf) == 0 && !inListItem && strings.HasPrefix(line, "    ")) {
 			flush(i)
 			bufStart = i + 1
 			buf = append(buf, line)
@@ -383,35 +400,87 @@ type LineEdit struct {
 	Replacement string // empty string deletes the range; non-empty replaces it in-place
 }
 
-// ApplyEdits removes or replaces exact 1-indexed line ranges while preserving
-// original formatting byte-for-byte on all untouched lines.
+// ApplyEdits removes or replaces exact 1-indexed line ranges. Untouched lines
+// stay byte-for-byte identical, line endings included; blank lines are only
+// tidied where a removal left two blank runs touching (or a blank run at the
+// very start or end of the document).
 func ApplyEdits(content string, edits []LineEdit) string {
 	if len(edits) == 0 {
 		return content
 	}
-	content = strings.ReplaceAll(content, "\r\n", "\n")
-	lines := strings.Split(content, "\n")
+	crlf := strings.Contains(content, "\r\n")
+	trailingNL := strings.HasSuffix(content, "\n")
+	lines := strings.Split(strings.TrimSuffix(content, "\n"), "\n")
 	editAt := make(map[int]LineEdit, len(edits))
 	for _, e := range edits {
 		editAt[e.StartLine] = e
 	}
-	kept := make([]string, 0, len(lines))
+	blank := func(l string) bool { return strings.TrimSpace(l) == "" }
+	type out struct {
+		line string
+		seam bool // a removal happened just before this line
+	}
+	kept := make([]out, 0, len(lines))
+	seam := false
 	for ln := 1; ln <= len(lines); ln++ {
 		if e, ok := editAt[ln]; ok {
 			if e.Replacement != "" {
-				kept = append(kept, strings.Split(e.Replacement, "\n")...)
+				for _, r := range strings.Split(e.Replacement, "\n") {
+					if crlf {
+						r += "\r"
+					}
+					kept = append(kept, out{line: r, seam: seam})
+					seam = false
+				}
+			} else {
+				seam = true
 			}
-			ln = e.EndLine
+			if e.EndLine > ln {
+				ln = e.EndLine
+			}
 			continue
 		}
-		kept = append(kept, lines[ln-1])
+		kept = append(kept, out{line: lines[ln-1], seam: seam})
+		seam = false
 	}
-	out := multiNLRe.ReplaceAllString(strings.Join(kept, "\n"), "\n\n")
-	out = strings.TrimSpace(out)
-	if out == "" {
+	endSeam := seam
+	var res []string
+	for i, k := range kept {
+		if blank(k.line) {
+			// Drop a blank that a removal made redundant: right after another
+			// blank across a seam, at the very top after a removal, or as part of
+			// a blank run a removal pushed to the end.
+			prevBlank := len(res) > 0 && blank(res[len(res)-1])
+			seamHere := k.seam || (i > 0 && kept[i-1].seam && blank(kept[i-1].line))
+			if seamHere && (prevBlank || len(res) == 0) {
+				continue
+			}
+			if endSeam {
+				rest := true
+				for _, r := range kept[i:] {
+					if !blank(r.line) {
+						rest = false
+						break
+					}
+				}
+				if rest {
+					break
+				}
+			}
+		}
+		res = append(res, k.line)
+	}
+	if len(res) == 0 {
 		return ""
 	}
-	return out + "\n"
+	joined := strings.Join(res, "\n")
+	if trailingNL || endSeam {
+		if crlf && !strings.HasSuffix(joined, "\r") {
+			joined += "\r"
+		}
+		joined += "\n"
+	}
+	return joined
 }
 
 // Reconstruct removes the exact 1-indexed line ranges marked for removal.
