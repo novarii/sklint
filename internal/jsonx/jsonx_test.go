@@ -9,6 +9,9 @@ func TestUniqueKeys(t *testing.T) {
 		`{"x":[{"p":1},{"p":1,"p":2}]}`,
 		`{"a":1} {"a":2}`,
 		`{"a":`,
+		`{"noul":1,"Noul":2}`,
+		`{"x":{"ANSWERS":{},"answers":{}}}`,
+		`{"sk":1,"ſK":2}`, // long s and Kelvin sign fold to s and k
 	} {
 		if UniqueKeys([]byte(bad)) == nil {
 			t.Errorf("accepted %s", bad)

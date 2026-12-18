@@ -22,8 +22,8 @@ type Entry struct {
 // FormatVersion is bumped whenever how answers are validated changes, so
 // entries written under looser rules are never reused. f2: answers must be
 // complete (an older build cached missing answers as 0). f3: no key may
-// repeat anywhere in a reply or entry.
-const FormatVersion = "f3"
+// repeat anywhere in a reply or entry. f4: nor repeat but for case.
+const FormatVersion = "f4"
 
 // namespace is sklint's own directory under the cache root; cache clear
 // removes only this, so a shared root (SKLINT_CACHE_DIR) is safe.

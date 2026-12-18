@@ -63,8 +63,8 @@ func cacheFile(t *testing.T, key string, raw string, version string) string {
 }
 
 func TestCacheRejectsNestedDuplicatesAndOldFormat(t *testing.T) {
-	if cache.FormatVersion != "f3" {
-		t.Fatalf("FormatVersion = %s, want f3", cache.FormatVersion)
+	if cache.FormatVersion != "f4" {
+		t.Fatalf("FormatVersion = %s, want f4", cache.FormatVersion)
 	}
 	key := cache.Key("p", "m", markdown.Block{Kind: markdown.KindBlock, Text: "z"})
 	dir := cacheFile(t, key, `{"model":"m","scores":{"a":0.9},"scores":{"a":0.1}}`, "")
@@ -75,5 +75,9 @@ func TestCacheRejectsNestedDuplicatesAndOldFormat(t *testing.T) {
 	dir = cacheFile(t, key, `{"model":"m","scores":{"a":0.9}}`, "f2")
 	if _, ok := cache.New(dir).Get("p", "m", key); ok {
 		t.Fatal("f2 entry reused")
+	}
+	dir = cacheFile(t, key, `{"model":"m","scores":{"a":0.9}}`, "f3")
+	if _, ok := cache.New(dir).Get("p", "m", key); ok {
+		t.Fatal("f3 entry reused")
 	}
 }

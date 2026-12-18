@@ -7,12 +7,16 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"strings"
+	"unicode"
 )
 
 // UniqueKeys fails if any JSON object in raw, at any depth, names a key
 // twice. Decoding silently keeps the last one, so a reply answering a
 // question twice ("0.9", then "0.1"), or carrying two "answers" objects,
-// would pass as a single answer. raw must be one JSON value.
+// would pass as a single answer. Keys equal but for case count as the same
+// key: encoding/json matches field names case-insensitively. raw must be
+// one JSON value.
 func UniqueKeys(raw []byte) error {
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.UseNumber()
@@ -44,10 +48,10 @@ func walk(dec *json.Decoder) error {
 				return err
 			}
 			key, _ := tok.(string)
-			if seen[key] {
+			if seen[fold(key)] {
 				return fmt.Errorf("key %q appears twice", key)
 			}
-			seen[key] = true
+			seen[fold(key)] = true
 			if err := walk(dec); err != nil {
 				return err
 			}
@@ -61,4 +65,16 @@ func walk(dec *json.Decoder) error {
 	}
 	_, err = dec.Token() // the closing delimiter
 	return err
+}
+
+// fold maps s to one representative of the strings strings.EqualFold
+// holds equal to it: each rune becomes the smallest in its case orbit.
+func fold(s string) string {
+	return strings.Map(func(r rune) rune {
+		low := r
+		for f := unicode.SimpleFold(r); f != r; f = unicode.SimpleFold(f) {
+			low = min(low, f)
+		}
+		return low
+	}, s)
 }

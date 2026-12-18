@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -260,12 +261,14 @@ func New(cfg Config) (Judge, error) {
 	if cfg.MaxRetries < 0 {
 		cfg.MaxRetries = 0
 	}
+	client := NewHTTPClient(cfg.Timeout)
+	client.Transport = refuseRedirects{client.Transport}
 	b := driver{
 		provider:   spec.Name,
 		endpoint:   baseURL,
 		model:      model,
 		apiKey:     apiKey,
-		client:     NewHTTPClient(cfg.Timeout),
+		client:     client,
 		maxRetries: cfg.MaxRetries,
 	}
 	switch spec.Driver {
@@ -280,6 +283,24 @@ func New(cfg Config) (Judge, error) {
 	default:
 		return nil, fmt.Errorf("unsupported driver %q", spec.Driver)
 	}
+}
+
+// errRedirect: the judge answered with a redirect. Judge POSTs carry API
+// keys and skill text, so none is followed, and its Location (which may be
+// signed) is never quoted.
+var errRedirect = errors.New("judge answered with a redirect; refusing")
+
+// refuseRedirects turns any 3xx into errRedirect before the client sees it:
+// the client's own error for an unparseable Location quotes it.
+type refuseRedirects struct{ next http.RoundTripper }
+
+func (t refuseRedirects) RoundTrip(req *http.Request) (*http.Response, error) {
+	resp, err := t.next.RoundTrip(req)
+	if err == nil && resp.StatusCode >= 300 && resp.StatusCode <= 399 {
+		resp.Body.Close()
+		return nil, errRedirect
+	}
+	return resp, err
 }
 
 // driver holds what every backend shares: endpoint, credentials, HTTP client.
@@ -448,6 +469,9 @@ func doJSONWithRetry(ctx context.Context, client *http.Client, url string, heade
 			if ctx.Err() != nil {
 				return nil, ctx.Err()
 			}
+			if errors.Is(err, errRedirect) {
+				return nil, fmt.Errorf("POST %s: %w", redact.URL(url), errRedirect)
+			}
 			// Go's error names the request URL, which may carry a key.
 			lastErr = redact.Error(err)
 			if attempt == maxRetries {
@@ -459,8 +483,11 @@ func doJSONWithRetry(ctx context.Context, client *http.Client, url string, heade
 			continue
 		}
 
-		respBody, readErr := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+		respBody, readErr := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
 		resp.Body.Close()
+		if readErr == nil && len(respBody) > maxResponseBytes {
+			return nil, fmt.Errorf("judge response larger than 4 MiB; refusing")
+		}
 		if readErr != nil {
 			lastErr = readErr
 			if attempt == maxRetries {
@@ -477,11 +504,7 @@ func doJSONWithRetry(ctx context.Context, client *http.Client, url string, heade
 		}
 
 		retryable := resp.StatusCode == 408 || resp.StatusCode == 429 || resp.StatusCode == 529 || (resp.StatusCode >= 500 && resp.StatusCode <= 599)
-		snippet := string(respBody)
-		if len(snippet) > 300 {
-			snippet = snippet[:300]
-		}
-		lastErr = fmt.Errorf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(snippet))
+		lastErr = fmt.Errorf("HTTP %d%s", resp.StatusCode, errorMessage(respBody))
 		if !retryable || attempt == maxRetries {
 			return nil, lastErr
 		}
@@ -490,6 +513,38 @@ func doJSONWithRetry(ctx context.Context, client *http.Client, url string, heade
 		}
 	}
 	return nil, fmt.Errorf("upstream failed after %d retries: %w", maxRetries, lastErr)
+}
+
+// maxResponseBytes caps a judge reply; a larger one is refused, never truncated.
+const maxResponseBytes = 4 << 20
+
+// errorMessage is the safe part of an error reply: only a short message
+// field (`{"error":"..."}` or `{"error":{"message":"..."}}`), on one line,
+// with no URL in it. The rest of the body, which may echo the request or a
+// signed URL, is never shown.
+func errorMessage(body []byte) string {
+	var v struct {
+		Error   json.RawMessage `json:"error"`
+		Message string          `json:"message"`
+	}
+	if json.Unmarshal(body, &v) != nil {
+		return ""
+	}
+	msg := v.Message
+	var s string
+	var o struct {
+		Message string `json:"message"`
+	}
+	if json.Unmarshal(v.Error, &s) == nil {
+		msg = s
+	} else if json.Unmarshal(v.Error, &o) == nil && o.Message != "" {
+		msg = o.Message
+	}
+	msg = strings.Join(strings.Fields(msg), " ")
+	if msg == "" || len(msg) > 200 || strings.Contains(msg, "://") || strings.ContainsAny(msg, "?@") {
+		return ""
+	}
+	return ": " + msg
 }
 
 func backoffDuration(attempt int, retryAfter string) time.Duration {
