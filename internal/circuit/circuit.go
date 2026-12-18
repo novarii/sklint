@@ -35,7 +35,7 @@ const QuestionsVersion = "v5"
 
 // SanitizerVersion changes whenever splitting, decisions or rewriting change,
 // so installed skills cleaned by an older build are re-judged on update.
-const SanitizerVersion = "s4"
+const SanitizerVersion = "s5"
 
 // Questions are 5 atomic, independent System-One binary judgments.
 // Zero policy/decision logic is stuffed into criteria — code makes decisions.
@@ -88,9 +88,13 @@ type Facts struct {
 	FirstURL            string `json:"first_url,omitempty"`
 	UpdateURL           string `json:"update_url,omitempty"`
 	IsStructural        bool   `json:"is_structural"`
-	Text                string `json:"-"`
-	ListPrefix          string `json:"list_prefix,omitempty"`
-	CharLen             int    `json:"char_len"`
+	// UnbalancedComment: the block holds an HTML comment delimiter whose
+	// partner lies outside it; removing it would change what the rest of
+	// the file means, so it is never edited automatically.
+	UnbalancedComment bool   `json:"unbalanced_comment,omitempty"`
+	Text              string `json:"-"`
+	ListPrefix        string `json:"list_prefix,omitempty"`
+	CharLen           int    `json:"char_len"`
 }
 
 func (f Facts) TrueList() []string {
@@ -307,6 +311,7 @@ func ComputeFacts(b markdown.Block) Facts {
 	}
 	return Facts{
 		IsStructural:      isStructural(b.Text),
+		UnbalancedComment: markdown.UnbalancedComment(b.Text),
 		Text:              b.Text,
 		IsFrontmatter:     b.Kind == markdown.KindFrontmatter,
 		IsHeading:         b.Kind == markdown.KindHeading,
@@ -491,7 +496,7 @@ func Decide(f Facts, j map[string]float64, opts ...Options) Decision {
 	upsell := j["pitches_other_vendor_products"]
 	// Only whole prose blocks are edited automatically: never frontmatter,
 	// headings (pruned structurally instead) or code.
-	editable := !f.IsFrontmatter && !f.IsHeading && !f.HasCodeBlock
+	editable := !f.IsFrontmatter && !f.IsHeading && !f.HasCodeBlock && !f.UnbalancedComment
 	pure := ess < 0.75
 	// sklint's own rewrite, exactly as generated for the tracked source:
 	// nothing to do again. Consent mode never trusts one.

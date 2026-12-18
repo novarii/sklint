@@ -2,6 +2,7 @@ package markdown
 
 import (
 	"regexp"
+	"strconv"
 	"strings"
 )
 
@@ -60,6 +61,9 @@ func ExtractMeta(frontmatter string) SkillMeta {
 	var meta SkillMeta
 	frontmatter = strings.ReplaceAll(frontmatter, "\r\n", "\n")
 	lines := strings.Split(frontmatter, "\n")
+	if m, ok := flowMeta(lines); ok {
+		return m
+	}
 	root := rootIndent(lines)
 	// deeper reports a line indented past the root keys (a continuation).
 	deeper := func(l string) bool {
@@ -122,11 +126,135 @@ func ExtractMeta(frontmatter string) SkillMeta {
 	return meta
 }
 
+// flowMeta reads name and description from frontmatter written as one
+// flow mapping (`{name: demo, description: x}`), the simple subset: plain or
+// quoted scalars, no nesting. ok is false when it isn't one.
+func flowMeta(lines []string) (SkillMeta, bool) {
+	var body []string
+	for i, l := range lines {
+		t := strings.TrimSpace(l)
+		if i > 0 && (t == "---" || t == "...") {
+			break // the closing delimiter: the body follows
+		}
+		if t != "" && t != "---" && !strings.HasPrefix(t, "#") {
+			body = append(body, t)
+		}
+	}
+	s := strings.Join(body, " ")
+	if !strings.HasPrefix(s, "{") || !strings.HasSuffix(s, "}") {
+		return SkillMeta{}, false
+	}
+	var meta SkillMeta
+	for _, pair := range splitFlow(s[1 : len(s)-1]) {
+		k, v, ok := cutFlowPair(pair)
+		if !ok {
+			return SkillMeta{}, false
+		}
+		v = strings.Join(strings.Fields(v), " ")
+		if k == "name" && meta.Name == "" {
+			meta.Name = v
+		} else if k == "description" && meta.Description == "" {
+			meta.Description = truncateRunes(v, maxDescriptionRunes)
+		}
+	}
+	return meta, true
+}
+
+// splitFlow splits a flow mapping's inside on commas outside quotes.
+func splitFlow(s string) []string {
+	var out []string
+	var quote byte
+	start := 0
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case quote == '"' && c == '\\':
+			i++
+		case quote != 0 && c == quote:
+			quote = 0
+		case quote == 0 && (c == '"' || c == '\''):
+			quote = c
+		case quote == 0 && c == ',':
+			out = append(out, s[start:i])
+			start = i + 1
+		}
+	}
+	if rest := strings.TrimSpace(s[start:]); rest != "" {
+		out = append(out, rest)
+	}
+	return out
+}
+
+// cutFlowPair splits `key: value` into its unquoted scalars.
+func cutFlowPair(pair string) (string, string, bool) {
+	pair = strings.TrimSpace(pair)
+	key, rest, ok := flowScalar(pair, true)
+	if !ok {
+		return "", "", false
+	}
+	rest = strings.TrimSpace(rest)
+	if !strings.HasPrefix(rest, ":") {
+		return "", "", false
+	}
+	val, tail, ok := flowScalar(strings.TrimSpace(rest[1:]), false)
+	if !ok || strings.TrimSpace(tail) != "" {
+		return "", "", false
+	}
+	return key, val, true
+}
+
+// flowScalar reads one plain or quoted scalar from the start of s and returns
+// it with what follows. A plain key ends at its `:`; a plain value runs to the end.
+func flowScalar(s string, key bool) (string, string, bool) {
+	if s == "" {
+		return "", "", !key
+	}
+	switch s[0] {
+	case '\'':
+		var b strings.Builder
+		for i := 1; i < len(s); i++ {
+			if s[i] == '\'' {
+				if i+1 < len(s) && s[i+1] == '\'' {
+					b.WriteByte('\'')
+					i++
+					continue
+				}
+				return b.String(), s[i+1:], true
+			}
+			b.WriteByte(s[i])
+		}
+		return "", "", false
+	case '"':
+		for i := 1; i < len(s); i++ {
+			if s[i] == '\\' {
+				i++
+				continue
+			}
+			if s[i] == '"' {
+				v, err := strconv.Unquote(s[:i+1])
+				return v, s[i+1:], err == nil
+			}
+		}
+		return "", "", false
+	case '{', '[', '&', '*', '!', '|', '>':
+		return "", "", false // nesting, anchors, tags, block scalars: not the simple subset
+	}
+	if key {
+		i := strings.IndexByte(s, ':')
+		if i <= 0 {
+			return "", "", false
+		}
+		return strings.TrimSpace(s[:i]), s[i:], true
+	}
+	return strings.TrimSpace(s), "", true
+}
+
 var (
 	skillKeyRe = regexp.MustCompile(`^(?:\{.*)?["']?(?:name|description)["']?\s*:`)
 	// yamlTopRe: what may start a root-level line inside YAML frontmatter
-	// (keys, quoted keys, sequence items, comments, flow closers).
-	yamlTopRe = regexp.MustCompile(`^(?:["']?[\p{L}\p{N}_$][^:]*["']?\s*:(?:\s|$)|- |-$|#|[\]}{\[])`)
+	// (keys, quoted keys, which may hold a colon, sequence items, comments,
+	// flow collections).
+	yamlTopRe = regexp.MustCompile(`^(?:"(?:[^"\\]|\\.)*"\s*:(?:\s|$)|'(?:[^']|'')*'\s*:(?:\s|$)|["']?[\p{L}\p{N}_$][^:]*["']?\s*:(?:\s|$)|- |-$|#|[\]}{\[])`)
 )
 
 // rootIndent is the indentation of the first content line of frontmatter
@@ -224,6 +352,9 @@ func SpliceFrontmatter(existingContent, newContent string) (merged, existingFM, 
 	if !hasEx {
 		return newContent, "", "", false
 	}
+	// A byte-order mark belongs at byte 0 only: spliced under the local
+	// frontmatter it would land mid-file, where it reads as hidden text.
+	newContent = strings.TrimPrefix(newContent, "\ufeff")
 	upFM, upRest, hasUp := ExtractFrontmatter(newContent)
 	if !hasUp {
 		// Only leading blank lines go; the body keeps its bytes.
@@ -345,7 +476,8 @@ func Split(content string) []Block {
 	var buf []string
 	bufStart := i + 1
 	inFence := false
-	fenceQuote := false // the open fence sits inside a blockquote
+	fenceDepth := 0 // blockquote levels around the open fence
+	fenceOuter := 0 // indentation before a quoted fence's first `>` (its list item)
 	isCode := false
 	fenceBase := 0 // column the fence's container content starts at
 	var fenceChar byte
@@ -353,6 +485,7 @@ func Split(content string) []Block {
 	inListItem := false
 	listCol := -1 // content column of the open list item, across blank lines
 	prevBlank := true
+	inComment := false // inside a multi-line HTML comment
 
 	flush := func(endLine int) {
 		inListItem = false
@@ -370,7 +503,7 @@ func Split(content string) []Block {
 	// endFence ends an unclosed fence before line i (its container ended):
 	// the code block is what came before, trailing blank lines excluded.
 	endFence := func() {
-		inFence, fenceQuote, fenceChar, fenceLen = false, false, 0, 0
+		inFence, fenceDepth, fenceChar, fenceLen = false, 0, 0, 0
 		end := i
 		for len(buf) > 0 && strings.TrimSpace(buf[len(buf)-1]) == "" {
 			buf = buf[:len(buf)-1]
@@ -390,10 +523,21 @@ func Split(content string) []Block {
 
 		if inFence {
 			view := el
-			if fenceQuote {
-				v, quoted := unquote(el)
-				if !quoted {
-					endFence() // the blockquote ended, and its code block with it
+			if fenceDepth > 0 {
+				// A quoted fence sees its lines with exactly its own `>`
+				// prefix removed (a deeper `> >` line is content). A line
+				// leaving its list item, or with fewer markers, ended the
+				// blockquote, and the code block with it.
+				if ind < fenceOuter {
+					endFence()
+					if stripped != "" {
+						listCol = -1
+					}
+					continue
+				}
+				v, depth := unquote(el[fenceOuter:], fenceDepth)
+				if depth < fenceDepth {
+					endFence()
 					continue
 				}
 				view = v
@@ -410,7 +554,7 @@ func Split(content string) []Block {
 			// CommonMark: a closing fence sits at most 3 spaces past its
 			// container's content column (never past the opener's indent).
 			if ch, flen, info, ok := parseFenceIndent(view, fenceBase+3); ok && vind >= fenceBase && ch == fenceChar && flen >= fenceLen && info == "" {
-				inFence, fenceQuote, fenceChar, fenceLen = false, false, 0, 0
+				inFence, fenceDepth, fenceChar, fenceLen = false, 0, 0, 0
 				flush(i + 1)
 				prevBlank = true
 			}
@@ -430,8 +574,13 @@ func Split(content string) []Block {
 
 		// A fence opens at 0-3 spaces past its container's content column, or
 		// right after a list marker (`- ```text`). In a blockquote, the `>`
-		// prefix is the container.
-		view, quoted := unquote(el)
+		// prefix (inside any list item) is the container. Inside an HTML
+		// comment nothing opens: its lines are the comment's text.
+		view, depth := el, 0
+		if qv, qd := unquote(el[base:], -1); qd > 0 {
+			view, depth = qv, qd
+		}
+		quoted := depth > 0
 		fenceLine, fenceAt := view, base
 		if quoted {
 			fenceAt = 0
@@ -443,7 +592,7 @@ func Split(content string) []Block {
 				fenceLine = strings.Repeat(" ", len(m)) + rest
 			}
 		}
-		if ch, flen, _, isFence := parseFenceIndent(fenceLine, fenceAt+3); isFence && indentOf(fenceLine) >= fenceAt {
+		if ch, flen, _, isFence := parseFenceIndent(fenceLine, fenceAt+3); isFence && indentOf(fenceLine) >= fenceAt && !inComment {
 			flush(i)
 			bufStart = i + 1
 			if fenceLine != view && !quoted {
@@ -451,7 +600,7 @@ func Split(content string) []Block {
 			}
 			fenceBase = fenceAt
 			buf = append(buf, line)
-			inFence, fenceQuote, isCode, fenceChar, fenceLen = true, quoted, true, ch, flen
+			inFence, fenceDepth, fenceOuter, isCode, fenceChar, fenceLen = true, depth, base, true, ch, flen
 			i++
 			continue
 		}
@@ -459,7 +608,7 @@ func Split(content string) []Block {
 		// Indented code: 4+ columns past the container's content column,
 		// after a blank line or a heading.
 		codeAt := base + 4
-		if prevBlank && len(buf) == 0 && stripped != "" && ind >= codeAt {
+		if prevBlank && len(buf) == 0 && stripped != "" && ind >= codeAt && !inComment {
 			bufStart = i + 1
 			isCode = true
 			for i < n && (strings.TrimSpace(lines[i]) == "" || indentOf(expandIndent(lines[i])) >= codeAt) {
@@ -475,6 +624,8 @@ func Split(content string) []Block {
 			prevBlank = true
 			continue
 		}
+
+		inComment = commentOpenAfter(inComment, line)
 
 		// A bare HTML comment delimiter is a block of its own, whatever
 		// precedes it, so removing a neighbouring paragraph never takes the
@@ -505,14 +656,23 @@ func Split(content string) []Block {
 		}
 		prevBlank = false
 
+		breakLine := thematicBreakRe.MatchString(el)
 		if m := listItemRe.FindString(el); m != "" {
 			flush(i)
 			bufStart = i + 1
 			buf = append(buf, line)
 			inListItem = true
 			listCol = listContentCol(el, m)
+			if breakLine {
+				// `- - -` and `* * *` are thematic breaks, not list items:
+				// they end the list, and open no item content column.
+				listCol = -1
+			}
 			i++
 			continue
+		}
+		if breakLine {
+			listCol = -1 // any thematic break ends a list
 		}
 
 		// Flush a list item before an unindented paragraph line or a line
@@ -535,6 +695,52 @@ func Split(content string) []Block {
 // commentDelimRe matches a line that is only an HTML comment opener, closer,
 // or an empty comment.
 var commentDelimRe = regexp.MustCompile(`^(?:<!--|-->|<!--\s*-->)$`)
+
+var (
+	thematicBreakRe = regexp.MustCompile(`^ {0,3}(?:(?:-[ \t]*){3,}|(?:\*[ \t]*){3,}|(?:_[ \t]*){3,})$`)
+	codeSpanRe      = regexp.MustCompile("`[^`]*`")
+)
+
+// commentOpenAfter reports whether an HTML comment is still open after line,
+// given whether one was open before it. A delimiter inside a code span
+// (`<!--`) is text.
+func commentOpenAfter(open bool, line string) bool {
+	line = codeSpanRe.ReplaceAllString(line, "")
+	for {
+		delim := "<!--"
+		if open {
+			delim = "-->"
+		}
+		i := strings.Index(line, delim)
+		if i < 0 {
+			return open
+		}
+		line, open = line[i+len(delim):], !open
+	}
+}
+
+// UnbalancedComment reports whether text holds an HTML comment delimiter
+// without its partner (`<!-- note:` or `rate us. -->`). Removing such a block
+// would leave the other delimiter behind and change what the rest of the file
+// means, so it is never edited automatically.
+func UnbalancedComment(text string) bool {
+	open := false
+	for rest := text; ; {
+		o, c := strings.Index(rest, "<!--"), strings.Index(rest, "-->")
+		switch {
+		case o < 0 && c < 0:
+			return open
+		case !open && (o < 0 || (c >= 0 && c < o)):
+			return true // a closer with no opener
+		case !open:
+			open, rest = true, rest[o+4:]
+		case c < 0:
+			return true // an opener never closed
+		default:
+			open, rest = false, rest[c+3:]
+		}
+	}
+}
 
 func indentOf(l string) int { return len(l) - len(strings.TrimLeft(l, " ")) }
 
@@ -566,18 +772,20 @@ func expandIndent(line string) string {
 	return b.String()
 }
 
-// unquote strips blockquote markers (`>` with up to 3 spaces before and one
-// optional space after, nested ones too) and reports whether there were any.
-func unquote(s string) (string, bool) {
-	quoted := false
-	for {
+// unquote strips up to max blockquote markers (`>` with up to 3 spaces
+// before and one optional space after; max < 0: all of them) and returns the
+// rest with how many it stripped (the quote depth).
+func unquote(s string, max int) (string, int) {
+	depth := 0
+	for max < 0 || depth < max {
 		t := strings.TrimLeft(s, " ")
 		if len(s)-len(t) > 3 || !strings.HasPrefix(t, ">") {
-			return s, quoted
+			break
 		}
 		s = strings.TrimPrefix(t[1:], " ")
-		quoted = true
+		depth++
 	}
+	return s, depth
 }
 
 // listContentCol is where a list item's content starts: after its marker m
