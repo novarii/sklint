@@ -529,6 +529,10 @@ func Decide(f Facts, j map[string]float64, opts ...Options) Decision {
 	// A tracked skill is only rewritten to update from where it is tracked
 	// from; a self-update naming another URL is reviewed, not redirected.
 	rewriteURLOK := f.UpdateURL != "" && (opt.SourceURL == "" || f.UpdateURL == opt.SourceURL)
+	// The destination and name go into a one-line code span: a backtick or
+	// line break there would end it, so such a rewrite is reviewed instead.
+	// (No destination: a report-only placeholder is used.)
+	rewriteArgsOK := (opt.DestPath == "" || safeDest(opt.DestPath)) && (opt.Name == "" || safeDest(opt.Name))
 
 	type gate struct {
 		name        string
@@ -559,7 +563,7 @@ func Decide(f Facts, j map[string]float64, opts ...Options) Decision {
 			gate{
 				name:        "g_rewrite_self_upd",
 				action:      ActionRewrite,
-				hit:         editable && pure && !f.AlreadyUsesSklint && !ownRewrite && selfUpd >= 0.65 && f.MentionsSkillFile && rewriteURLOK,
+				hit:         editable && pure && !f.AlreadyUsesSklint && !ownRewrite && selfUpd >= 0.65 && f.MentionsSkillFile && rewriteURLOK && rewriteArgsOK,
 				note:        "Rewritten to route upstream skill updates through `sklint pull --preserve-frontmatter` so skills stay fresh without bypassing sanitization or busting prompt caches.",
 				replacement: buildSelfUpdateRewrite(f, opt.DestPath, opt.Name),
 			},
