@@ -5,7 +5,6 @@ import (
 	"html"
 	"os"
 	"path/filepath"
-	"sort"
 	"strings"
 
 	"github.com/novarii/sklint/internal/circuit"
@@ -23,21 +22,14 @@ func WriteHTML(reports []Report, outPath string) error {
 		changed := c["BLOCK"] + c["REWRITE"] + c["STRIP"] + c["REVIEW"]
 
 		fmt.Fprintf(&tabs, `<button class="tab %s" data-tab="%d"><span class="tab-name">%s</span><span class="tab-pills">`,
-			active, idx, html.EscapeString(safe(rep.Label)))
+			active, idx, html.EscapeString(Safe(rep.Label)))
 		if rep.Error != "" {
 			tabs.WriteString(`<span class="pill pill-strip">error</span>`)
 		} else {
-			if c["BLOCK"] > 0 {
-				fmt.Fprintf(&tabs, `<span class="pill pill-strip">%d block</span>`, c["BLOCK"])
-			}
-			if c["REWRITE"] > 0 {
-				fmt.Fprintf(&tabs, `<span class="pill pill-rewrite">%d rewrite</span>`, c["REWRITE"])
-			}
-			if c["STRIP"] > 0 {
-				fmt.Fprintf(&tabs, `<span class="pill pill-strip">%d strip</span>`, c["STRIP"])
-			}
-			if c["REVIEW"] > 0 {
-				fmt.Fprintf(&tabs, `<span class="pill pill-warn">%d review</span>`, c["REVIEW"])
+			for _, p := range [][2]string{{"BLOCK", "strip"}, {"REWRITE", "rewrite"}, {"STRIP", "strip"}, {"REVIEW", "warn"}} {
+				if n := c[p[0]]; n > 0 {
+					fmt.Fprintf(&tabs, `<span class="pill pill-%s">%d %s</span>`, p[1], n, strings.ToLower(p[0]))
+				}
 			}
 			if changed == 0 {
 				tabs.WriteString(`<span class="pill pill-ok">clean</span>`)
@@ -48,7 +40,7 @@ func WriteHTML(reports []Report, outPath string) error {
 		if rep.Error != "" {
 			fmt.Fprintf(&panels,
 				`<section class="panel %s" data-panel="%d"><div class="meta-bar"><div class="meta-stats"><span><strong>ERROR:</strong> %s</span></div></div></section>`,
-				active, idx, html.EscapeString(safe(rep.Error)),
+				active, idx, html.EscapeString(Safe(rep.Error)),
 			)
 			continue
 		}
@@ -62,23 +54,12 @@ func WriteHTML(reports []Report, outPath string) error {
 			if isChanged {
 				dataCh = "1"
 			}
-			escText := html.EscapeString(safe(b.Text))
+			escText := html.EscapeString(Safe(b.Text))
 
 			var trace strings.Builder
 			if isChanged {
-				type kv struct {
-					k string
-					v float64
-				}
-				var pairs []kv
-				for k, v := range it.Scores {
-					if v >= 0.05 || k == "is_essential_usage_doc" {
-						pairs = append(pairs, kv{k, v})
-					}
-				}
-				sort.Slice(pairs, func(i, j int) bool { return pairs[i].v > pairs[j].v })
 				var jRows strings.Builder
-				for _, p := range pairs {
+				for _, p := range topScores(it.Scores, 0.05) {
 					pct := int(p.v*100 + 0.5)
 					barCls := "bar-lo"
 					if p.k == "is_essential_usage_doc" {
@@ -95,10 +76,7 @@ func WriteHTML(reports []Report, outPath string) error {
 				for _, f := range it.Facts.TrueList() {
 					fmt.Fprintf(&fTags, `<span class="fact-tag">%s</span>`, html.EscapeString(f))
 				}
-				openAttr := ""
-				if act == circuit.ActionStrip || act == circuit.ActionBlock || act == circuit.ActionRewrite || act == circuit.ActionReview {
-					openAttr = "open"
-				}
+				openAttr := "open" // every changed row (isChanged) starts expanded
 				jHTML := jRows.String()
 				if jHTML == "" {
 					jHTML = `<div class="muted">decided by code alone (no model scores)</div>`
@@ -114,8 +92,8 @@ func WriteHTML(reports []Report, outPath string) error {
 				fmt.Fprintf(&trace,
 					`<details class="trace" %s><summary><span class="badge badge-%s">%s</span><span class="rule-name">%s</span><span class="loc">L%d–%d · %s</span></summary>%s<div class="trace-body"><div class="trace-col"><div class="trace-hdr">judgments · %s (%s)</div>%s</div><div class="trace-col"><div class="trace-hdr">facts · code</div><div class="facts-wrap">%s</div></div></div></details>`,
 					openAttr, strings.ToLower(string(act)), act, html.EscapeString(it.Decision.Rule),
-					b.StartLine, b.EndLine, html.EscapeString(safe(b.Heading)),
-					noteHTML, html.EscapeString(rep.Provider), html.EscapeString(safe(rep.Model)), jHTML, fHTML,
+					b.StartLine, b.EndLine, html.EscapeString(Safe(b.Heading)),
+					noteHTML, html.EscapeString(rep.Provider), html.EscapeString(Safe(rep.Model)), jHTML, fHTML,
 				)
 			}
 
@@ -126,7 +104,7 @@ func WriteHTML(reports []Report, outPath string) error {
 				rightCell = fmt.Sprintf(`<div class="cell cell-after cell-removed"><div class="removed-note">Removed by <code>%s</code></div></div>`, html.EscapeString(it.Decision.Rule))
 			case circuit.ActionRewrite:
 				leftCell = fmt.Sprintf(`<div class="cell cell-before"><div class="line-no">L%d–%d (raw upstream)</div><pre class="code del">%s</pre></div>`, b.StartLine, b.EndLine, escText)
-				rightCell = fmt.Sprintf(`<div class="cell cell-after"><div class="line-no">Rewritten safely via <code>%s</code></div><pre class="code ins">%s</pre></div>`, html.EscapeString(it.Decision.Rule), html.EscapeString(safe(it.Decision.Replacement)))
+				rightCell = fmt.Sprintf(`<div class="cell cell-after"><div class="line-no">Rewritten safely via <code>%s</code></div><pre class="code ins">%s</pre></div>`, html.EscapeString(it.Decision.Rule), html.EscapeString(Safe(it.Decision.Replacement)))
 			case circuit.ActionReview:
 				leftCell = fmt.Sprintf(`<div class="cell cell-before"><div class="line-no">L%d–%d</div><pre class="code">%s</pre></div>`, b.StartLine, b.EndLine, escText)
 				rightCell = fmt.Sprintf(`<div class="cell cell-after"><div class="line-no">Kept — surface to agent/human to trim clause</div><pre class="code">%s</pre></div>`, escText)
@@ -142,7 +120,7 @@ func WriteHTML(reports []Report, outPath string) error {
 		fmt.Fprintf(&panels,
 			`<section class="panel %s" data-panel="%d"><div class="meta-bar"><div class="meta-stats"><span><strong>%d → %d</strong> lines</span><span><strong>%d</strong> blocked</span><span><strong>%d</strong> rewritten</span><span><strong>%d</strong> stripped</span><span><strong>%d</strong> review</span><span><strong>%d</strong> untouched</span><span><strong>%dms</strong> (%s/%s · %d cached)</span></div><div class="meta-actions"><label class="toggle"><input type="checkbox" class="only-changed" checked> Show changed &amp; review only</label></div></div><div class="col-headers"><div>Before (Upstream SKILL.md)</div><div>After (Sanitized SKILL.md)</div></div><div class="diff-list">%s</div></section>`,
 			active, idx, rep.BeforeLines, rep.AfterLines, c["BLOCK"], c["REWRITE"], c["STRIP"], c["REVIEW"], c["KEEP"],
-			rep.ElapsedMs, html.EscapeString(rep.Provider), html.EscapeString(safe(rep.Model)), rep.CacheHits,
+			rep.ElapsedMs, html.EscapeString(rep.Provider), html.EscapeString(Safe(rep.Model)), rep.CacheHits,
 			rows.String(),
 		)
 	}

@@ -28,13 +28,10 @@ type Report struct {
 	Input       string               `json:"-"`
 }
 
-// safe makes untrusted text printable: control characters (escape
+// Safe makes untrusted text printable: control characters (escape
 // sequences) and invisible/bidi characters are shown as visible codes, so a
 // skill can neither rewrite the terminal nor hide text in a finding.
-// Safe is safe for callers outside the package (HTML report).
-func Safe(s string) string { return safe(s) }
-
-func safe(s string) string {
+func Safe(s string) string {
 	var b strings.Builder
 	for _, r := range s {
 		switch {
@@ -55,13 +52,13 @@ func safe(s string) string {
 
 func WriteTerminal(w io.Writer, rep Report, verbose bool) {
 	if rep.Error != "" {
-		fmt.Fprintf(w, "\n=== %s (%s · %s) ===\n", safe(rep.Label), rep.Provider, safe(rep.Model))
-		fmt.Fprintf(w, "ERROR: %s\n", safe(rep.Error))
+		fmt.Fprintf(w, "\n=== %s (%s · %s) ===\n", Safe(rep.Label), rep.Provider, Safe(rep.Model))
+		fmt.Fprintf(w, "ERROR: %s\n", Safe(rep.Error))
 		return
 	}
 	c := rep.Counts
 	fmt.Fprintf(w, "\n=== %s (%s · %s · %s · %d/%d cached) ===\n",
-		safe(rep.Label), rep.Provider, safe(rep.Model),
+		Safe(rep.Label), rep.Provider, Safe(rep.Model),
 		(time.Duration(rep.ElapsedMs) * time.Millisecond).Round(time.Millisecond),
 		rep.CacheHits, rep.CacheHits+rep.NetworkReq,
 	)
@@ -73,7 +70,7 @@ func WriteTerminal(w io.Writer, rep Report, verbose bool) {
 		if act == circuit.ActionKeep && !verbose {
 			continue
 		}
-		preview := strings.Join(strings.Fields(safe(it.Block.Text)), " ")
+		preview := strings.Join(strings.Fields(Safe(it.Block.Text)), " ")
 		if r := []rune(preview); len(r) > 125 {
 			preview = string(r[:125]) + "..."
 		}
@@ -81,36 +78,41 @@ func WriteTerminal(w io.Writer, rep Report, verbose bool) {
 		if it.Pass > 0 {
 			pass = fmt.Sprintf(" [after pass %d]", it.Pass)
 		}
-		fmt.Fprintf(w, "  [%-7s] L%d-%d%s (%s) <- %s\n", act, it.Block.StartLine, it.Block.EndLine, pass, safe(it.Block.Heading), it.Decision.Rule)
+		fmt.Fprintf(w, "  [%-7s] L%d-%d%s (%s) <- %s\n", act, it.Block.StartLine, it.Block.EndLine, pass, Safe(it.Block.Heading), it.Decision.Rule)
 		if it.Decision.Note != "" {
 			fmt.Fprintf(w, "    note: %s\n", it.Decision.Note)
 		}
 		fmt.Fprintf(w, "    text: %s\n", preview)
 		if it.Decision.Replacement != "" {
-			fmt.Fprintf(w, "    repl: %s\n", safe(it.Decision.Replacement))
+			fmt.Fprintf(w, "    repl: %s\n", Safe(it.Decision.Replacement))
 		}
-		if len(it.Scores) > 0 {
-			type kv struct {
-				k string
-				v float64
-			}
-			var pairs []kv
-			for k, v := range it.Scores {
-				if v >= 0.20 || k == "is_essential_usage_doc" {
-					pairs = append(pairs, kv{k, v})
-				}
-			}
-			sort.Slice(pairs, func(i, j int) bool { return pairs[i].v > pairs[j].v })
-			var parts []string
-			for _, p := range pairs {
-				parts = append(parts, fmt.Sprintf("%s=%.2f", p.k, p.v))
-			}
-			if len(parts) > 0 {
-				fmt.Fprintf(w, "    judg: %s\n", strings.Join(parts, "  "))
-			}
+		var parts []string
+		for _, p := range topScores(it.Scores, 0.20) {
+			parts = append(parts, fmt.Sprintf("%s=%.2f", p.k, p.v))
+		}
+		if len(parts) > 0 {
+			fmt.Fprintf(w, "    judg: %s\n", strings.Join(parts, "  "))
 		}
 		if tf := it.Facts.TrueList(); len(tf) > 0 {
 			fmt.Fprintf(w, "    code: %s\n", strings.Join(tf, " "))
 		}
 	}
+}
+
+type score struct {
+	k string
+	v float64
+}
+
+// topScores lists scores of at least min (and always the essential-doc
+// score), highest first.
+func topScores(scores map[string]float64, min float64) []score {
+	var out []score
+	for k, v := range scores {
+		if v >= min || k == "is_essential_usage_doc" {
+			out = append(out, score{k, v})
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].v > out[j].v })
+	return out
 }
