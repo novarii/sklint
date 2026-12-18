@@ -191,7 +191,25 @@ func Fetch(ctx context.Context, client *http.Client, rawURL, etag, lastMod strin
 	return FetchResult{}, lastErr
 }
 
+// resolveLockfile is the real file a lockfile path names: a symlinked
+// lockfile (one kept in a dotfiles repo) is locked, read and replaced where
+// it lives, so the link survives. A broken symlink is refused, never replaced.
+func resolveLockfile(path string) (string, error) {
+	real, err := filepath.EvalSymlinks(path)
+	if err == nil {
+		return real, nil
+	}
+	if fi, lerr := os.Lstat(path); lerr == nil && fi.Mode()&os.ModeSymlink != 0 {
+		return "", fmt.Errorf("lockfile %s is a broken symlink; refusing to replace it", path)
+	}
+	return path, nil // doesn't exist yet
+}
+
 func LoadLockfile(path string) (*Lockfile, error) {
+	path, err := resolveLockfile(path)
+	if err != nil {
+		return nil, err
+	}
 	raw, err := os.ReadFile(path)
 	if os.IsNotExist(err) {
 		return &Lockfile{Version: 1, Skills: map[string]LockEntry{}}, nil
@@ -210,6 +228,10 @@ func LoadLockfile(path string) (*Lockfile, error) {
 }
 
 func SaveLockfile(path string, lf *Lockfile) error {
+	path, err := resolveLockfile(path)
+	if err != nil {
+		return err
+	}
 	raw, err := json.MarshalIndent(lf, "", "  ")
 	if err != nil {
 		return err
@@ -266,6 +288,10 @@ func writeAtomicMode(path string, data []byte, mode os.FileMode, keepMode bool) 
 // short read-modify-write and returns its release. On Unix it is an OS
 // advisory lock (flock), released by the kernel if the process dies.
 func LockLockfile(path string) (func(), error) {
+	path, err := resolveLockfile(path)
+	if err != nil {
+		return nil, err
+	}
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return nil, err
 	}
