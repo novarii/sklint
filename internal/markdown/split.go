@@ -80,41 +80,32 @@ func ExtractMeta(frontmatter string) SkillMeta {
 			continue
 		}
 		val := strings.TrimSpace(line[colon+1:])
-		if val == "" || val == ">" || val == ">-" || val == ">+" || val == "|" || val == "|-" || val == "|+" {
-			var parts []string
-			for i+1 < len(lines) {
-				next := lines[i+1]
-				if t := strings.TrimRight(next, " \t\r"); t == "---" || t == "..." {
-					break
-				}
-				if strings.TrimSpace(next) == "" {
-					i++
-					continue
-				}
-				if !strings.HasPrefix(next, " ") && !strings.HasPrefix(next, "\t") {
-					break
-				}
-				parts = append(parts, strings.TrimSpace(next))
-				i++
-			}
-			val = strings.Join(parts, " ")
-		} else {
-			// Also join indented continuation lines for folded plain scalars.
-			var parts []string
+		// A block scalar (`>`, `|`, or nothing) spans blank lines; a plain
+		// scalar's indented continuation lines end at the first blank one.
+		block := val == "" || val == ">" || val == ">-" || val == ">+" || val == "|" || val == "|-" || val == "|+"
+		var parts []string
+		if !block {
 			parts = append(parts, unquoteYAML(val))
-			for i+1 < len(lines) {
-				next := lines[i+1]
-				if t := strings.TrimRight(next, " \t\r"); t == "---" || t == "..." || strings.TrimSpace(next) == "" {
-					break
-				}
-				if !strings.HasPrefix(next, " ") && !strings.HasPrefix(next, "\t") {
-					break
-				}
-				parts = append(parts, strings.TrimSpace(next))
-				i++
-			}
-			val = strings.Join(parts, " ")
 		}
+		for i+1 < len(lines) {
+			next := lines[i+1]
+			if t := strings.TrimRight(next, " \t\r"); t == "---" || t == "..." {
+				break
+			}
+			if strings.TrimSpace(next) == "" {
+				if !block {
+					break
+				}
+				i++
+				continue
+			}
+			if !strings.HasPrefix(next, " ") && !strings.HasPrefix(next, "\t") {
+				break
+			}
+			parts = append(parts, strings.TrimSpace(next))
+			i++
+		}
+		val = strings.Join(parts, " ")
 		val = strings.Join(strings.Fields(unquoteYAML(val)), " ")
 		if key == "name" && meta.Name == "" {
 			meta.Name = val
@@ -225,14 +216,9 @@ func FrontmatterDiff(oldFM, newFM string) string {
 	return b.String()
 }
 
-// parseFence parses a CommonMark fenced code opener/closer line.
+// parseFenceIndent parses a CommonMark fenced code opener/closer line with up
+// to maxIndent leading spaces (CommonMark: 3; more inside a list item's content).
 // Returns the fence character ('`' or '~'), run length (>=3), trimmed info string, and ok.
-func parseFence(line string) (ch byte, length int, info string, ok bool) {
-	return parseFenceIndent(line, 3)
-}
-
-// parseFenceIndent is parseFence allowing up to maxIndent leading spaces
-// (CommonMark: 3; more inside a list item's content).
 func parseFenceIndent(line string, maxIndent int) (ch byte, length int, info string, ok bool) {
 	if ind := len(line) - len(strings.TrimLeft(line, " ")); ind > maxIndent || strings.HasPrefix(strings.TrimLeft(line, " "), "\t") {
 		return 0, 0, "", false
@@ -263,9 +249,6 @@ func parseFenceIndent(line string, maxIndent int) (ch byte, length int, info str
 var (
 	headingRe  = regexp.MustCompile(`^ {0,3}#{1,6}(?:[ \t]|$)`)
 	listItemRe = regexp.MustCompile(`^ {0,3}(?:[-*+]|\d{1,9}[.)])[ \t]`)
-	// MaxHeadingContext caps how much of a heading travels with every block
-	// under it, to the judge and into cache keys.
-
 )
 
 // Split deterministically divides a SKILL.md document into frontmatter, headings,
@@ -282,22 +265,17 @@ func Split(content string) []Block {
 	blocks := make([]Block, 0, 64)
 	i := 0
 	var meta SkillMeta
+	add := func(start, end int, heading string, kind BlockKind, code bool, text string) {
+		blocks = append(blocks, Block{Index: len(blocks), StartLine: start, EndLine: end, Heading: heading, Kind: kind, IsCode: code,
+			Text: text, SkillName: meta.Name, SkillDescription: meta.Description})
+	}
 
 	// Optional YAML frontmatter
 	if end := frontmatterEnd(lines); end > 0 {
 		fmText := strings.Join(lines[0:end+1], "\n")
 		meta = ExtractMeta(fmText)
 		meta.Name = truncateRunes(meta.Name, maxContextRunes)
-		blocks = append(blocks, Block{
-			Index:            0,
-			StartLine:        1,
-			EndLine:          end + 1,
-			Heading:          "(frontmatter)",
-			Kind:             KindFrontmatter,
-			Text:             fmText,
-			SkillName:        meta.Name,
-			SkillDescription: meta.Description,
-		})
+		add(1, end+1, "(frontmatter)", KindFrontmatter, false, fmText)
 		i = end + 1
 	}
 
@@ -324,17 +302,7 @@ func Split(content string) []Block {
 		}
 		txt := strings.TrimRight(strings.Join(buf, "\n"), " \t\n")
 		if strings.TrimSpace(txt) != "" {
-			blocks = append(blocks, Block{
-				Index:            len(blocks),
-				StartLine:        bufStart,
-				EndLine:          endLine,
-				Heading:          heading,
-				Kind:             KindBlock,
-				IsCode:           code,
-				Text:             txt,
-				SkillName:        meta.Name,
-				SkillDescription: meta.Description,
-			})
+			add(bufStart, endLine, heading, KindBlock, code, txt)
 		}
 		buf = buf[:0]
 	}
@@ -349,9 +317,7 @@ func Split(content string) []Block {
 			// CommonMark: a closing fence sits at most 3 spaces past its
 			// container's content column (never past the opener's indent).
 			if ch, flen, info, ok := parseFenceIndent(line, fenceBase+3); ok && ind >= fenceBase && ch == fenceChar && flen >= fenceLen && info == "" {
-				inFence = false
-				fenceChar = 0
-				fenceLen = 0
+				inFence, fenceChar, fenceLen = false, 0, 0
 				flush(i + 1)
 				prevBlank = true
 			}
@@ -373,7 +339,7 @@ func Split(content string) []Block {
 		// right after a list marker (`- ```text`).
 		fenceLine, fenceAt := line, base
 		if m := listItemRe.FindString(line); m != "" {
-			if _, _, _, ok := parseFence(line[len(m):]); ok {
+			if _, _, _, ok := parseFenceIndent(line[len(m):], 3); ok {
 				fenceLine, fenceAt = strings.Repeat(" ", len(m))+line[len(m):], len(m)
 			}
 		}
@@ -385,10 +351,7 @@ func Split(content string) []Block {
 			}
 			fenceBase = fenceAt
 			buf = append(buf, line)
-			inFence = true
-			isCode = true
-			fenceChar = ch
-			fenceLen = flen
+			inFence, isCode, fenceChar, fenceLen = true, true, ch, flen
 			i++
 			continue
 		}
@@ -417,16 +380,7 @@ func Split(content string) []Block {
 			flush(i)
 			listCol = -1
 			heading = truncateRunes(stripped, maxContextRunes)
-			blocks = append(blocks, Block{
-				Index:            len(blocks),
-				StartLine:        i + 1,
-				EndLine:          i + 1,
-				Heading:          heading,
-				Kind:             KindHeading,
-				Text:             line,
-				SkillName:        meta.Name,
-				SkillDescription: meta.Description,
-			})
+			add(i+1, i+1, heading, KindHeading, false, line)
 			i++
 			prevBlank = false
 			continue
