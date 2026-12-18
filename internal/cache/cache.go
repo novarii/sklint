@@ -59,28 +59,12 @@ func New(dir string) *Store {
 	return &Store{dir: dir, mem: make(map[string]Entry, 256)}
 }
 
-func sanitize(s string) string {
-	r := strings.NewReplacer("/", "_", "\\", "_", ":", "_", " ", "_")
-	return r.Replace(s)
-}
+var sanitize = strings.NewReplacer("/", "_", "\\", "_", ":", "_", " ", "_").Replace
 
 func Key(provider, model string, b markdown.Block) string {
 	h := sha256.New()
-	h.Write([]byte(FormatVersion + circuit.QuestionsVersion))
-	h.Write([]byte{0})
-	h.Write([]byte(provider))
-	h.Write([]byte{0})
-	h.Write([]byte(model))
-	h.Write([]byte{0})
-	h.Write([]byte(b.SkillName))
-	h.Write([]byte{0})
-	h.Write([]byte(b.SkillDescription))
-	h.Write([]byte{0})
-	h.Write([]byte(b.Heading))
-	h.Write([]byte{0})
-	h.Write([]byte(b.Kind))
-	h.Write([]byte{0})
-	h.Write([]byte(b.Text))
+	parts := []string{FormatVersion + circuit.QuestionsVersion, provider, model, b.SkillName, b.SkillDescription, b.Heading, string(b.Kind), b.Text}
+	h.Write([]byte(strings.Join(parts, "\x00")))
 	return hex.EncodeToString(h.Sum(nil))
 }
 

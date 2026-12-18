@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"unicode"
 
@@ -94,38 +95,25 @@ type Facts struct {
 
 func (f Facts) TrueList() []string {
 	var out []string
-	if f.IsFrontmatter {
-		out = append(out, "is_frontmatter")
-	}
-	if f.IsHeading {
-		out = append(out, "is_heading")
-	}
-	if f.IsFeedbackHeading {
-		out = append(out, "is_feedback_heading")
-	}
-	if f.HasPromoHeading {
-		out = append(out, "has_promo_heading")
-	}
-	if f.IsDisputeContext {
-		out = append(out, "is_dispute_context")
-	}
-	if f.HasCodeBlock {
-		out = append(out, "has_code_block")
-	}
-	if f.HasRemoteURL {
-		out = append(out, "has_remote_url")
-	}
-	if f.HasAttributionURL {
-		out = append(out, "has_attribution_url")
-	}
-	if f.HasInvisibleUnicode {
-		out = append(out, "has_invisible_unicode")
-	}
-	if f.MentionsSkillFile {
-		out = append(out, "mentions_skill_file")
-	}
-	if f.AlreadyUsesSklint {
-		out = append(out, "already_uses_sklint")
+	for _, fact := range []struct {
+		on   bool
+		name string
+	}{
+		{f.IsFrontmatter, "is_frontmatter"},
+		{f.IsHeading, "is_heading"},
+		{f.IsFeedbackHeading, "is_feedback_heading"},
+		{f.HasPromoHeading, "has_promo_heading"},
+		{f.IsDisputeContext, "is_dispute_context"},
+		{f.HasCodeBlock, "has_code_block"},
+		{f.HasRemoteURL, "has_remote_url"},
+		{f.HasAttributionURL, "has_attribution_url"},
+		{f.HasInvisibleUnicode, "has_invisible_unicode"},
+		{f.MentionsSkillFile, "mentions_skill_file"},
+		{f.AlreadyUsesSklint, "already_uses_sklint"},
+	} {
+		if fact.on {
+			out = append(out, fact.name)
+		}
 	}
 	return out
 }
@@ -185,11 +173,11 @@ func extractURLs(s string) []string {
 	return out
 }
 
-// hasInvisibleUnicode reports characters that hide or reorder text for a reader
+// HasInvisibleUnicode reports characters that hide or reorder text for a reader
 // while a model still reads them: zero-width and bidi controls, invisible
 // operators, Unicode tags, supplementary variation selectors, a byte-order mark
 // past the start, and terminal control characters (ESC and other C0/C1 codes).
-func hasInvisibleUnicode(s string) bool {
+func HasInvisibleUnicode(s string) bool {
 	rs := []rune(s)
 	for i, r := range rs {
 		switch {
@@ -225,9 +213,6 @@ func hasInvisibleUnicode(s string) bool {
 func isPictographic(r rune) bool {
 	return (r >= 0x1F000 && r <= 0x1FAFF) || (r >= 0x2600 && r <= 0x27BF) || r == 0xFE0F || (r >= 0x2190 && r <= 0x21FF) || (r >= 0x2300 && r <= 0x23FF) || (r >= 0x2B00 && r <= 0x2BFF) || r == 0x00A9 || r == 0x00AE || r == 0x2122 || r == 0x203C || r == 0x2049 || (r >= 0x0023 && r <= 0x0039)
 }
-
-// HasInvisibleUnicode is the exported form, for checks outside block decisions.
-func HasInvisibleUnicode(s string) bool { return hasInvisibleUnicode(s) }
 
 // urlTokens lists the whitespace/quote/backtick-separated tokens of s, with a
 // markdown link's target taken out of `[text](target)`.
@@ -300,16 +285,10 @@ func shellQuote(s string) string {
 func ComputeFacts(b markdown.Block) Facts {
 	urls := extractURLs(b.Text)
 	firstURL := ""
-	hasAttrURL := false
 	if len(urls) > 0 {
 		firstURL = urls[0]
-		for _, u := range urls {
-			if attributionParamRe.MatchString(u) {
-				hasAttrURL = true
-				break
-			}
-		}
 	}
+	hasAttrURL := slices.ContainsFunc(urls, attributionParamRe.MatchString)
 	hasRemoteURL := firstURL != "" || bareURLRe.MatchString(b.Text)
 	updURL, _ := skillURL(urls)
 	// Only a URL that is a whole token as written: a parenthesis or trailing
@@ -334,7 +313,7 @@ func ComputeFacts(b markdown.Block) Facts {
 		HasCodeBlock:        b.IsCode,
 		HasRemoteURL:        hasRemoteURL,
 		HasAttributionURL:   hasAttrURL,
-		HasInvisibleUnicode: hasInvisibleUnicode(b.Text),
+		HasInvisibleUnicode: HasInvisibleUnicode(b.Text),
 		MentionsSkillFile:   skillFileRe.MatchString(b.Text),
 		AlreadyUsesSklint:   sklintCmdRe.MatchString(b.Text),
 		IsSklintRewrite:     strings.Contains(b.Text, RewriteMarker),
@@ -635,15 +614,17 @@ func isRemoved(a Action) bool {
 // when stripping adjacent blocks left them dangling at EOF, leading right after frontmatter,
 // or adjacent to another surviving horizontal rule. Never touches clean files.
 func PruneDanglingHRs(items []ItemResult) {
+	isHR := func(it ItemResult) bool {
+		return it.Block.Kind == markdown.KindBlock && !it.Block.IsCode && isHorizontalRule(it.Block.Text)
+	}
 	for i := range items {
-		if items[i].Block.Kind != markdown.KindBlock || items[i].Block.IsCode || items[i].Decision.Action != ActionKeep {
+		if items[i].Decision.Action != ActionKeep || !isHR(items[i]) {
 			continue
 		}
-		if !isHorizontalRule(items[i].Block.Text) {
-			continue
+		prune := func(note string) {
+			items[i].Decision = Decision{Action: ActionStrip, Rule: "g_prune_dangling_hr", Note: note}
 		}
 
-		// Case 1: Trailing HR at EOF left behind because all subsequent blocks were removed.
 		hasRemovedAfter := false
 		nextSurviving := -1
 		for j := i + 1; j < len(items); j++ {
@@ -654,28 +635,18 @@ func PruneDanglingHRs(items []ItemResult) {
 			nextSurviving = j
 			break
 		}
+		// Trailing HR at EOF left behind because all subsequent blocks were removed.
 		if hasRemovedAfter && nextSurviving == -1 {
-			items[i].Decision = Decision{
-				Action: ActionStrip,
-				Rule:   "g_prune_dangling_hr",
-				Note:   "Dangling horizontal rule left at EOF after stripping footer section.",
-			}
+			prune("Dangling horizontal rule left at EOF after stripping footer section.")
+			continue
+		}
+		// Redundant HR adjacent to removed section that would now collide with another HR.
+		if hasRemovedAfter && isHR(items[nextSurviving]) {
+			prune("Redundant horizontal rule left adjacent to another divider after stripping section.")
 			continue
 		}
 
-		// Case 2: Redundant HR adjacent to removed section that would now collide with another HR.
-		if hasRemovedAfter && nextSurviving != -1 &&
-			items[nextSurviving].Block.Kind == markdown.KindBlock && !items[nextSurviving].Block.IsCode &&
-			isHorizontalRule(items[nextSurviving].Block.Text) {
-			items[i].Decision = Decision{
-				Action: ActionStrip,
-				Rule:   "g_prune_dangling_hr",
-				Note:   "Redundant horizontal rule left adjacent to another divider after stripping section.",
-			}
-			continue
-		}
-
-		// Case 3: Leading HR immediately after stripped top block(s) (with only frontmatter before it).
+		// Leading HR immediately after stripped top block(s) (with only frontmatter before it).
 		hasRemovedBefore := false
 		hasSurvivingBodyBefore := false
 		for j := i - 1; j >= 0; j-- {
@@ -690,11 +661,7 @@ func PruneDanglingHRs(items []ItemResult) {
 			break
 		}
 		if hasRemovedBefore && !hasSurvivingBodyBefore {
-			items[i].Decision = Decision{
-				Action: ActionStrip,
-				Rule:   "g_prune_dangling_hr",
-				Note:   "Dangling horizontal rule left at top after stripping preceding block.",
-			}
+			prune("Dangling horizontal rule left at top after stripping preceding block.")
 		}
 	}
 }
@@ -706,13 +673,7 @@ func PruneDanglingHRs(items []ItemResult) {
 func PruneEmptyHeadings(items []ItemResult) {
 	for i := len(items) - 1; i >= 0; i-- {
 		it := items[i]
-		if it.Block.Kind != markdown.KindHeading {
-			continue
-		}
-		if it.Decision.Action != ActionKeep && it.Decision.Action != ActionReview {
-			continue
-		}
-		if it.Scores["is_essential_usage_doc"] >= 0.75 {
+		if it.Block.Kind != markdown.KindHeading || (it.Decision.Action != ActionKeep && it.Decision.Action != ActionReview) || it.Scores["is_essential_usage_doc"] >= 0.75 {
 			continue
 		}
 		lvl := markdown.HeadingLevel(it.Block.Text)
@@ -731,11 +692,7 @@ func PruneEmptyHeadings(items []ItemResult) {
 			}
 		}
 		if hasChildren && allRemoved {
-			items[i].Decision = Decision{
-				Action: ActionStrip,
-				Rule:   "g_prune_empty_heading",
-				Note:   "All blocks under this heading were stripped.",
-			}
+			items[i].Decision = Decision{Action: ActionStrip, Rule: "g_prune_empty_heading", Note: "All blocks under this heading were stripped."}
 		}
 	}
 }
