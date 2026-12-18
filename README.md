@@ -61,9 +61,12 @@ npx skills add novarii/sklint
 
 ## Quick Usage
 
+You need one API key for a decision-model backend. The quickest free option is a
+[Google AI Studio](https://aistudio.google.com/apikey) key (`GEMINI_API_KEY`, free 200 RPM tier).
+
 ```bash
 # Export an API key for any supported backend (auto-detected)
-export TYPESAFE_API_KEY=...   # or GEMINI_API_KEY, OPENROUTER_API_KEY, OPENAI_API_KEY, GROQ_API_KEY, ...
+export GEMINI_API_KEY=...   # or TYPESAFE_API_KEY, OPENROUTER_API_KEY, OPENAI_API_KEY, GROQ_API_KEY, ...
 
 # Lint a skill or whole directory (block SHA-256 cached)
 sklint lint ~/.agents/skills/
@@ -79,6 +82,10 @@ sklint pull https://example.com/SKILL.md -o ~/.agents/skills/example/SKILL.md
 
 # Re-pull & re-sanitize all tracked skills (ETag 304 + block SHA-256 cache)
 sklint update
+
+# In CI or a pre-commit hook: exit non-zero on BLOCK (or STRIP) findings.
+# Without --ci, lint only reports and exits 0; pull/update/strip -w always refuse to write on BLOCK.
+sklint lint --ci ~/.agents/skills/
 
 # Swap decision-model provider on the fly
 sklint providers

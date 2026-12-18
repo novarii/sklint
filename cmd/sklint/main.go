@@ -260,6 +260,19 @@ func resolveSkillFiles(targets []string) ([]string, error) {
 	return files, nil
 }
 
+// lockDest returns the destination as recorded in the lockfile: a ~/ path is
+// kept as written (portable across machines), anything else made absolute.
+func lockDest(p string) (string, error) {
+	if strings.HasPrefix(p, "~/") || filepath.IsAbs(p) {
+		return filepath.Clean(p), nil
+	}
+	abs, err := filepath.Abs(p)
+	if err != nil {
+		return "", fmt.Errorf("resolve %s: %w", p, err)
+	}
+	return abs, nil
+}
+
 func labelForPath(p string) string {
 	base := filepath.Base(p)
 	if strings.EqualFold(base, "SKILL.md") {
@@ -612,9 +625,27 @@ func runPull(args []string) error {
 		return fmt.Errorf("usage: sklint pull [flags] <url> -o <dest-path>")
 	}
 	rawURL := fs.Arg(0)
+	// Stored absolute (or under ~/), so `sklint update` writes the same file from any directory.
+	outPath, err = lockDest(outPath)
+	if err != nil {
+		return err
+	}
 	dest := upstream.ExpandPath(outPath)
+	explicitName := name != ""
 	if name == "" {
 		name = labelForPath(dest)
+	}
+	if !dryRun {
+		lf, err := upstream.LoadLockfile(cf.lockfile)
+		if err != nil {
+			return err
+		}
+		if prev, ok := lf.Skills[name]; ok && upstream.ExpandPath(prev.Dest) != dest {
+			if explicitName {
+				return fmt.Errorf("lockfile already tracks %q at %s; pick another --name", name, prev.Dest)
+			}
+			return fmt.Errorf("lockfile already tracks a skill named %q at %s; pass --name to track this one separately", name, prev.Dest)
+		}
 	}
 
 	j, err := newLazyJudge(cf)

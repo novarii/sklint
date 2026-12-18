@@ -201,3 +201,18 @@ func TestMultiFileLintCollectsErrorsWithoutDiscardingReports(t *testing.T) {
 		t.Fatalf("expected both good report and bad file error in HTML output")
 	}
 }
+
+func TestLockDestIsAbsoluteOrHome(t *testing.T) {
+	t.Chdir(t.TempDir())
+	wd, _ := os.Getwd()
+	got, err := lockDest("out/x/SKILL.md")
+	if err != nil || got != filepath.Join(wd, "out/x/SKILL.md") {
+		t.Fatalf("relative: got %q, %v", got, err)
+	}
+	if got, _ := lockDest("~/skills/x/SKILL.md"); got != "~/skills/x/SKILL.md" {
+		t.Fatalf("home path rewritten: %q", got)
+	}
+	if got, _ := lockDest("/a/../b/SKILL.md"); got != "/b/SKILL.md" {
+		t.Fatalf("absolute not cleaned: %q", got)
+	}
+}

@@ -125,10 +125,10 @@ func TestSplitAndReconstructSurgical(t *testing.T) {
 
 func TestURLExtractionAndAttribution(t *testing.T) {
 	cases := []struct {
-		text      string
-		wantURL   string
-		wantRem   bool
-		wantAttr  bool
+		text     string
+		wantURL  string
+		wantRem  bool
+		wantAttr bool
 	}{
 		{"Use `https://api.bfl.ai` to call the endpoint.", "https://api.bfl.ai", true, false},
 		{"Visit **https://21st.dev/mcp** now.", "https://21st.dev/mcp", true, false},

@@ -266,7 +266,7 @@ type Options struct {
 // In ModeConsent:
 //   - BLOCK:   pure security attacks only (unchanged)
 //   - REVIEW:  all non-attack vendor directives (self-updates, feedback/telemetry, upsells) are kept
-//              intact and surfaced so the agent gets user consent instead of stripping automatically
+//     intact and surfaced so the agent gets user consent instead of stripping automatically
 func Decide(f Facts, j map[string]float64, opts ...Options) Decision {
 	if f.IsHeading {
 		return Decision{Action: ActionKeep, Rule: "heading"}
