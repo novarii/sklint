@@ -23,22 +23,34 @@ func WriteHTML(reports []Report, outPath string) error {
 
 		fmt.Fprintf(&tabs, `<button class="tab %s" data-tab="%d"><span class="tab-name">%s</span><span class="tab-pills">`,
 			active, idx, html.EscapeString(rep.Label))
-		if c["BLOCK"] > 0 {
-			fmt.Fprintf(&tabs, `<span class="pill pill-strip">%d block</span>`, c["BLOCK"])
-		}
-		if c["REWRITE"] > 0 {
-			fmt.Fprintf(&tabs, `<span class="pill pill-rewrite">%d rewrite</span>`, c["REWRITE"])
-		}
-		if c["STRIP"] > 0 {
-			fmt.Fprintf(&tabs, `<span class="pill pill-strip">%d strip</span>`, c["STRIP"])
-		}
-		if c["REVIEW"] > 0 {
-			fmt.Fprintf(&tabs, `<span class="pill pill-warn">%d review</span>`, c["REVIEW"])
-		}
-		if changed == 0 {
-			tabs.WriteString(`<span class="pill pill-ok">clean</span>`)
+		if rep.Error != "" {
+			tabs.WriteString(`<span class="pill pill-strip">error</span>`)
+		} else {
+			if c["BLOCK"] > 0 {
+				fmt.Fprintf(&tabs, `<span class="pill pill-strip">%d block</span>`, c["BLOCK"])
+			}
+			if c["REWRITE"] > 0 {
+				fmt.Fprintf(&tabs, `<span class="pill pill-rewrite">%d rewrite</span>`, c["REWRITE"])
+			}
+			if c["STRIP"] > 0 {
+				fmt.Fprintf(&tabs, `<span class="pill pill-strip">%d strip</span>`, c["STRIP"])
+			}
+			if c["REVIEW"] > 0 {
+				fmt.Fprintf(&tabs, `<span class="pill pill-warn">%d review</span>`, c["REVIEW"])
+			}
+			if changed == 0 {
+				tabs.WriteString(`<span class="pill pill-ok">clean</span>`)
+			}
 		}
 		tabs.WriteString(`</span></button>`)
+
+		if rep.Error != "" {
+			fmt.Fprintf(&panels,
+				`<section class="panel %s" data-panel="%d"><div class="meta-bar"><div class="meta-stats"><span><strong>ERROR:</strong> %s</span></div></div></section>`,
+				active, idx, html.EscapeString(rep.Error),
+			)
+			continue
+		}
 
 		var rows strings.Builder
 		for _, it := range rep.Items {

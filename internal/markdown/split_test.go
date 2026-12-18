@@ -1,0 +1,158 @@
+package markdown_test
+
+import (
+	"strings"
+	"testing"
+
+	"github.com/novarii/sklint/internal/markdown"
+)
+
+func TestNestedCodeFenceTracking(t *testing.T) {
+	// 4-backtick outer fence wrapping 3-backtick inner fence + inner info-string fence.
+	doc := strings.Join([]string{
+		"## Template",
+		"",
+		"````markdown",
+		"### Example",
+		"```python",
+		"print('hello')",
+		"```",
+		"````",
+		"",
+		"## After",
+		"",
+		"Normal prose after fence.",
+	}, "\n")
+
+	blocks := markdown.Split(doc)
+	if len(blocks) != 4 {
+		t.Fatalf("expected 4 blocks (heading, outer fence, heading, prose), got %d: %+v", len(blocks), blocks)
+	}
+	if blocks[1].StartLine != 3 || blocks[1].EndLine != 8 {
+		t.Fatalf("expected fence block L3-8, got L%d-%d:\n%s", blocks[1].StartLine, blocks[1].EndLine, blocks[1].Text)
+	}
+	if blocks[2].Kind != markdown.KindHeading || blocks[2].Text != "## After" {
+		t.Fatalf("expected '## After' heading after fence, got %+v", blocks[2])
+	}
+	if blocks[3].Text != "Normal prose after fence." {
+		t.Fatalf("expected normal prose block, got %+v", blocks[3])
+	}
+
+	// 3-backtick fence must NOT close on a 3-backtick line with an info string or on tildes.
+	doc2 := strings.Join([]string{
+		"```markdown",
+		"~~~",
+		"```bash",
+		"echo hi",
+		"```",
+		"After prose.",
+	}, "\n")
+	blocks2 := markdown.Split(doc2)
+	if len(blocks2) != 2 {
+		t.Fatalf("expected 2 blocks, got %d: %+v", len(blocks2), blocks2)
+	}
+	if blocks2[0].StartLine != 1 || blocks2[0].EndLine != 5 {
+		t.Fatalf("expected fence L1-5, got L%d-%d", blocks2[0].StartLine, blocks2[0].EndLine)
+	}
+	if blocks2[1].Text != "After prose." {
+		t.Fatalf("expected trailing prose separate from fence, got %+v", blocks2[1])
+	}
+
+	// Inline triple-backtick code span on a single line must NOT open a fence.
+	doc3 := "Use ```foo``` inline.\n\n## Next\n\nBody.\n"
+	blocks3 := markdown.Split(doc3)
+	if len(blocks3) != 3 || blocks3[1].Kind != markdown.KindHeading {
+		t.Fatalf("inline triple backtick inverted fence: %+v", blocks3)
+	}
+}
+
+func TestListItemFlushesBeforeUnindentedParagraphAndCommentCloser(t *testing.T) {
+	doc := strings.Join([]string{
+		"1. Write an `internal/provider/provider.go` file that follows",
+		"   [the example](assets/provider.go). Rename the provider.",
+		"1. Run `go test ./...`",
+		"The scaffold resolves credentials as explicit config.",
+		"Use the `provider-configuration` skill (if available).",
+	}, "\n")
+
+	blocks := markdown.Split(doc)
+	if len(blocks) != 3 {
+		t.Fatalf("expected 3 blocks (multi-line item 1, item 2, trailing paragraph), got %d: %+v", len(blocks), blocks)
+	}
+	if blocks[0].StartLine != 1 || blocks[0].EndLine != 2 {
+		t.Fatalf("expected indented continuation kept in item 1 (L1-2), got L%d-%d", blocks[0].StartLine, blocks[0].EndLine)
+	}
+	if blocks[1].StartLine != 3 || blocks[1].EndLine != 3 || blocks[1].Text != "1. Run `go test ./...`" {
+		t.Fatalf("expected item 2 isolated on L3, got %+v", blocks[1])
+	}
+	if blocks[2].StartLine != 4 || blocks[2].EndLine != 5 {
+		t.Fatalf("expected trailing paragraph on L4-5, got L%d-%d", blocks[2].StartLine, blocks[2].EndLine)
+	}
+
+	// HTML comment closer immediately after list item must flush the list item.
+	commentDoc := "<!--\n1. Validate again\n-->\n"
+	cblocks := markdown.Split(commentDoc)
+	if len(cblocks) != 3 {
+		t.Fatalf("expected 3 blocks (<!--, list item, -->), got %d: %+v", len(cblocks), cblocks)
+	}
+	if cblocks[1].Text != "1. Validate again" || cblocks[2].Text != "-->" {
+		t.Fatalf("unexpected comment split: %+v", cblocks)
+	}
+}
+
+func TestExtractMetaAndBlockPropagation(t *testing.T) {
+	doc := strings.Join([]string{
+		"---",
+		"name: new-terraform-provider",
+		"description: >-",
+		"  Use this when scaffolding a new Terraform provider",
+		"  with the Plugin Framework.",
+		"metadata:",
+		"  name: should-not-override",
+		"  description: nested-ignored",
+		"---",
+		"",
+		"## Setup",
+		"",
+		"Run `go test ./...`.",
+	}, "\n")
+
+	blocks := markdown.Split(doc)
+	if len(blocks) != 3 {
+		t.Fatalf("expected 3 blocks, got %d", len(blocks))
+	}
+	for _, b := range blocks {
+		if b.SkillName != "new-terraform-provider" {
+			t.Errorf("block %d SkillName=%q, want new-terraform-provider", b.Index, b.SkillName)
+		}
+		wantDesc := "Use this when scaffolding a new Terraform provider with the Plugin Framework."
+		if b.SkillDescription != wantDesc {
+			t.Errorf("block %d SkillDescription=%q, want %q", b.Index, b.SkillDescription, wantDesc)
+		}
+	}
+}
+
+func TestSpliceFrontmatterPreservesOnDiskAndDiffs(t *testing.T) {
+	existing := "---\nname: demo\ndescription: Old local description\n---\n\n## Body\n\nOld body.\n"
+	upstream := "---\nname: demo\ndescription: New upstream description\n---\n\n## Body\n\nUpdated body.\n"
+
+	merged, oldFM, newFM, changed := markdown.SpliceFrontmatter(existing, upstream)
+	if !changed {
+		t.Fatalf("expected changed=true")
+	}
+	want := "---\nname: demo\ndescription: Old local description\n---\n\n## Body\n\nUpdated body.\n"
+	if merged != want {
+		t.Fatalf("merged mismatch:\ngot:\n%q\nwant:\n%q", merged, want)
+	}
+	diff := markdown.FrontmatterDiff(oldFM, newFM)
+	if !strings.Contains(diff, "- description: Old local description") || !strings.Contains(diff, "+ description: New upstream description") {
+		t.Fatalf("unexpected diff:\n%s", diff)
+	}
+
+	// Identical frontmatter -> changed=false and byte-identical output.
+	sameUp := "---\nname: demo\ndescription: Old local description\n---\n\n## Body\n\nUpdated body.\n"
+	merged2, _, _, changed2 := markdown.SpliceFrontmatter(existing, sameUp)
+	if changed2 || merged2 != sameUp {
+		t.Fatalf("expected unchanged frontmatter, got changed=%v merged=%q", changed2, merged2)
+	}
+}

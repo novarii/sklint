@@ -22,10 +22,16 @@ type Report struct {
 	NetworkReq  int                  `json:"network_requests"`
 	Counts      map[string]int       `json:"counts"`
 	Items       []circuit.ItemResult `json:"items"`
+	Error       string               `json:"error,omitempty"`
 	AfterMD     string               `json:"-"`
 }
 
 func WriteTerminal(w io.Writer, rep Report, verbose bool) {
+	if rep.Error != "" {
+		fmt.Fprintf(w, "\n=== %s (%s · %s) ===\n", rep.Label, rep.Provider, rep.Model)
+		fmt.Fprintf(w, "ERROR: %s\n", rep.Error)
+		return
+	}
 	c := rep.Counts
 	fmt.Fprintf(w, "\n=== %s (%s · %s · %s · %d/%d cached) ===\n",
 		rep.Label, rep.Provider, rep.Model,

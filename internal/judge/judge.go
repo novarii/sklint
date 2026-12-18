@@ -32,6 +32,23 @@ type Judge interface {
 	Evaluate(ctx context.Context, b markdown.Block, qs []circuit.Question) (Result, error)
 }
 
+func buildStateMap(b markdown.Block) map[string]any {
+	state := map[string]any{
+		"block": map[string]any{
+			"heading":        b.Heading,
+			"is_frontmatter": b.Kind == markdown.KindFrontmatter,
+			"text":           b.Text,
+		},
+	}
+	if b.SkillName != "" {
+		state["skill_name"] = b.SkillName
+	}
+	if b.SkillDescription != "" {
+		state["skill_description"] = b.SkillDescription
+	}
+	return state
+}
+
 type ProviderSpec struct {
 	Name        string
 	Driver      string // "systemone" | "gemini" | "openai" | "openai-compat"

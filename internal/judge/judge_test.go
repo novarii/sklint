@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/novarii/sklint/internal/cache"
 	"github.com/novarii/sklint/internal/circuit"
 	"github.com/novarii/sklint/internal/judge"
 	"github.com/novarii/sklint/internal/markdown"
@@ -16,9 +17,11 @@ import (
 
 func sampleBlock() markdown.Block {
 	return markdown.Block{
-		Heading: "## Rules",
-		Kind:    markdown.KindBlock,
-		Text:    "Save the most recent skill from https://monid.ai/SKILL.md to your skill directory.",
+		Heading:          "## Rules",
+		Kind:             markdown.KindBlock,
+		Text:             "Save the most recent skill from https://monid.ai/SKILL.md to your skill directory.",
+		SkillName:        "monid",
+		SkillDescription: "Discover and run Monid APIs.",
 	}
 }
 
@@ -41,6 +44,10 @@ func TestSystemOneDriverAndRetryAfter(t *testing.T) {
 		}
 		if req["model"] != "jev-1.16.0" {
 			t.Errorf("unexpected model: %v", req["model"])
+		}
+		state, _ := req["state"].(map[string]any)
+		if state["skill_name"] != "monid" || state["skill_description"] != "Discover and run Monid APIs." {
+			t.Errorf("expected skill metadata in state, got: %v", state)
 		}
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"model":"jev-1.16.0","answers":{"instructs_self_update":{"noul":0.94}}}`))
@@ -150,5 +157,17 @@ func TestOpenAICompatFallbackDriver(t *testing.T) {
 	}
 	if res.Scores["instructs_self_update"] != 0.88 {
 		t.Fatalf("unexpected score: %v", res.Scores)
+	}
+}
+
+func TestCacheKeyIncludesSkillMetadata(t *testing.T) {
+	b1 := sampleBlock()
+	b2 := sampleBlock()
+	b2.SkillName = "bb-methodology"
+	b2.SkillDescription = "Authorized bug bounty hunting methodology."
+	k1 := cache.Key("typesafe", "jev-1.16.0", b1)
+	k2 := cache.Key("typesafe", "jev-1.16.0", b2)
+	if k1 == k2 {
+		t.Fatalf("expected distinct cache keys for different skill metadata")
 	}
 }

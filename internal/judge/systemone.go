@@ -59,14 +59,8 @@ func (j *SystemOneJudge) Evaluate(ctx context.Context, b markdown.Block, qs []ci
 		}
 	}
 	reqBody, err := json.Marshal(sysOneRequest{
-		Model: j.model,
-		State: map[string]any{
-			"block": map[string]any{
-				"heading":        b.Heading,
-				"is_frontmatter": b.Kind == markdown.KindFrontmatter,
-				"text":           b.Text,
-			},
-		},
+		Model:     j.model,
+		State:     buildStateMap(b),
 		Questions: qMap,
 	})
 	if err != nil {

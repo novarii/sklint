@@ -61,13 +61,7 @@ func (j *OpenAIDecisionsJudge) Evaluate(ctx context.Context, b markdown.Block, q
 			},
 		})
 	}
-	stateJSON, _ := json.Marshal(map[string]any{
-		"block": map[string]any{
-			"heading":        b.Heading,
-			"is_frontmatter": b.Kind == markdown.KindFrontmatter,
-			"text":           b.Text,
-		},
-	})
+	stateJSON, _ := json.Marshal(buildStateMap(b))
 	reqBody, err := json.Marshal(openaiDecisionReq{
 		Model:     j.model,
 		Input:     string(stateJSON),

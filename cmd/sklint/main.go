@@ -1,10 +1,12 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
@@ -356,7 +358,7 @@ func analyzeContent(ctx context.Context, label, source string, opts circuit.Opti
 		return render.Report{}, firstErr
 	}
 
-	circuit.PruneEmptyHeadings(results)
+	circuit.PruneArtifacts(results, opts.Mode)
 
 	counts := map[string]int{"BLOCK": 0, "REWRITE": 0, "STRIP": 0, "REVIEW": 0, "KEEP": 0}
 	var edits []markdown.LineEdit
@@ -368,7 +370,11 @@ func analyzeContent(ctx context.Context, label, source string, opts circuit.Opti
 		}
 		switch it.Decision.Action {
 		case circuit.ActionStrip, circuit.ActionBlock:
-			edits = append(edits, markdown.LineEdit{StartLine: it.Block.StartLine, EndLine: it.Block.EndLine})
+			// Never silently delete a YAML frontmatter block; frontmatter BLOCKs must
+			// refuse to write rather than corrupting skill discovery/prompt caches.
+			if it.Block.Kind != markdown.KindFrontmatter {
+				edits = append(edits, markdown.LineEdit{StartLine: it.Block.StartLine, EndLine: it.Block.EndLine})
+			}
 		case circuit.ActionRewrite:
 			edits = append(edits, markdown.LineEdit{StartLine: it.Block.StartLine, EndLine: it.Block.EndLine, Replacement: it.Decision.Replacement})
 		}
@@ -389,6 +395,39 @@ func analyzeContent(ctx context.Context, label, source string, opts circuit.Opti
 		Items:       results,
 		AfterMD:     afterMD,
 	}, nil
+}
+
+// writeFileIfChanged writes data to path only if the file does not exist or its bytes differ.
+// Skipping no-op writes prevents spurious chokidar / fileWatcher reload events in agent harnesses.
+func writeFileIfChanged(path string, data []byte) (bool, error) {
+	if existing, err := os.ReadFile(path); err == nil && bytes.Equal(existing, data) {
+		return false, nil
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return false, err
+	}
+	if err := os.WriteFile(path, data, 0o644); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// applyFrontmatterPolicy splices existing on-disk YAML frontmatter onto afterMD when preserveFM
+// is enabled and dest already exists on disk, printing any upstream frontmatter diff to stderr.
+func applyFrontmatterPolicy(dest, afterMD string, preserveFM bool, stderr io.Writer) string {
+	if !preserveFM {
+		return afterMD
+	}
+	existing, err := os.ReadFile(dest)
+	if err != nil {
+		return afterMD
+	}
+	merged, oldFM, newFM, changed := markdown.SpliceFrontmatter(string(existing), afterMD)
+	if changed && stderr != nil {
+		fmt.Fprintf(stderr, "note: preserved on-disk YAML frontmatter for %s to protect harness prompt caches (re-run with --update-frontmatter between sessions to apply):\n%s",
+			dest, markdown.FrontmatterDiff(oldFM, newFM))
+	}
+	return merged
 }
 
 func runLint(args []string, stripMode bool) error {
@@ -457,15 +496,27 @@ func runLint(args []string, stripMode bool) error {
 		}(idx, f)
 	}
 	wg.Wait()
-	for _, e := range errs {
+
+	var collectedErrs []string
+	for i, e := range errs {
 		if e != nil {
-			return e
+			reports[i] = render.Report{
+				Label:    labelForPath(files[i]),
+				Source:   files[i],
+				Provider: j.Provider(),
+				Model:    j.Model(),
+				Error:    e.Error(),
+			}
+			collectedErrs = append(collectedErrs, fmt.Sprintf("%s: %v", files[i], e))
 		}
 	}
 
 	hasBlock := false
 	hasStrip := false
 	for idx, rep := range reports {
+		if rep.Error != "" {
+			continue
+		}
 		if rep.Counts["BLOCK"] > 0 {
 			hasBlock = true
 		}
@@ -477,11 +528,27 @@ func runLint(args []string, stripMode bool) error {
 			if writeInPlace {
 				dest = files[idx]
 			}
-			if dest != "" {
-				if err := os.WriteFile(dest, []byte(rep.AfterMD), 0o644); err != nil {
-					return err
+			if rep.Counts["BLOCK"] > 0 {
+				target := dest
+				if target == "" {
+					target = files[idx]
 				}
-				fmt.Fprintf(os.Stderr, "wrote sanitized skill: %s (%d -> %d lines)\n", dest, rep.BeforeLines, rep.AfterLines)
+				msg := fmt.Sprintf("refusing to write %s: %d BLOCK finding(s) detected", target, rep.Counts["BLOCK"])
+				fmt.Fprintln(os.Stderr, msg)
+				collectedErrs = append(collectedErrs, msg)
+				continue
+			}
+			if dest != "" {
+				written, err := writeFileIfChanged(dest, []byte(rep.AfterMD))
+				if err != nil {
+					collectedErrs = append(collectedErrs, fmt.Sprintf("%s: %v", dest, err))
+					continue
+				}
+				if written {
+					fmt.Fprintf(os.Stderr, "wrote sanitized skill: %s (%d -> %d lines)\n", dest, rep.BeforeLines, rep.AfterLines)
+				} else {
+					fmt.Fprintf(os.Stderr, "unchanged skill (skipped write): %s (%d lines)\n", dest, rep.BeforeLines)
+				}
 			} else if !cf.jsonOut {
 				fmt.Print(rep.AfterMD)
 			}
@@ -507,6 +574,9 @@ func runLint(args []string, stripMode bool) error {
 		}
 	}
 
+	if len(collectedErrs) > 0 {
+		return fmt.Errorf("%d file(s) failed: %s", len(collectedErrs), strings.Join(collectedErrs, "; "))
+	}
 	if cf.ci && (hasBlock || (!stripMode && hasStrip)) {
 		os.Exit(3)
 	}
@@ -518,13 +588,16 @@ func runPull(args []string) error {
 	var cf commonFlags
 	bindCommon(fs, &cf)
 	var outPath, name string
-	var dryRun bool
+	var dryRun, preserveFM, updateFM bool
 	fs.StringVar(&outPath, "o", "", "Destination SKILL.md path (required)")
 	fs.StringVar(&name, "name", "", "Skill name in lockfile (defaults to parent dir name)")
 	fs.BoolVar(&dryRun, "dry-run", false, "Sanitize and report without writing files")
+	fs.BoolVar(&preserveFM, "preserve-frontmatter", true, "Preserve existing on-disk YAML frontmatter when updating an existing skill (protects harness prompt caches)")
+	fs.BoolVar(&updateFM, "update-frontmatter", false, "Overwrite on-disk YAML frontmatter with upstream changes (overrides --preserve-frontmatter)")
 	if err := fs.Parse(reorderFlags(fs, args)); err != nil {
 		return err
 	}
+	keepExistingFM := preserveFM && !updateFM
 	mode, err := circuit.ParseMode(cf.mode)
 	if err != nil {
 		return err
@@ -570,13 +643,12 @@ func runPull(args []string) error {
 	if rep.Counts["BLOCK"] > 0 {
 		return fmt.Errorf("refusing to write %s: %d BLOCK finding(s) detected", dest, rep.Counts["BLOCK"])
 	}
+	finalMD := applyFrontmatterPolicy(dest, rep.AfterMD, keepExistingFM, os.Stderr)
 	if dryRun {
 		return nil
 	}
-	if err := os.MkdirAll(filepath.Dir(dest), 0o755); err != nil {
-		return err
-	}
-	if err := os.WriteFile(dest, []byte(rep.AfterMD), 0o644); err != nil {
+	written, err := writeFileIfChanged(dest, []byte(finalMD))
+	if err != nil {
 		return err
 	}
 
@@ -590,13 +662,17 @@ func runPull(args []string) error {
 		ETag:           fetched.ETag,
 		LastModified:   fetched.LastModified,
 		UpstreamSHA256: fetched.SHA256,
-		CleanSHA256:    upstream.SHA256Hex(rep.AfterMD),
+		CleanSHA256:    upstream.SHA256Hex(finalMD),
 		UpdatedAt:      time.Now().UTC().Format(time.RFC3339),
 	}
 	if err := upstream.SaveLockfile(cf.lockfile, lf); err != nil {
 		return err
 	}
-	fmt.Printf("saved clean skill -> %s (tracked in %s)\n", dest, cf.lockfile)
+	if written {
+		fmt.Printf("saved clean skill -> %s (tracked in %s)\n", dest, cf.lockfile)
+	} else {
+		fmt.Printf("unchanged skill (skipped write) -> %s (tracked in %s)\n", dest, cf.lockfile)
+	}
 	return nil
 }
 
@@ -604,11 +680,14 @@ func runUpdate(args []string) error {
 	fs := flag.NewFlagSet("update", flag.ExitOnError)
 	var cf commonFlags
 	bindCommon(fs, &cf)
-	var dryRun bool
+	var dryRun, preserveFM, updateFM bool
 	fs.BoolVar(&dryRun, "dry-run", false, "Check and report without writing files")
+	fs.BoolVar(&preserveFM, "preserve-frontmatter", true, "Preserve existing on-disk YAML frontmatter when updating an existing skill (protects harness prompt caches)")
+	fs.BoolVar(&updateFM, "update-frontmatter", false, "Overwrite on-disk YAML frontmatter with upstream changes (overrides --preserve-frontmatter)")
 	if err := fs.Parse(reorderFlags(fs, args)); err != nil {
 		return err
 	}
+	keepExistingFM := preserveFM && !updateFM
 	mode, err := circuit.ParseMode(cf.mode)
 	if err != nil {
 		return err
@@ -664,15 +743,20 @@ func runUpdate(args []string) error {
 			fmt.Fprintf(os.Stderr, "SKIPPED %s: %d BLOCK finding(s)!\n", name, rep.Counts["BLOCK"])
 			continue
 		}
+		dest := upstream.ExpandPath(entry.Dest)
+		finalMD := applyFrontmatterPolicy(dest, rep.AfterMD, keepExistingFM, os.Stderr)
 		if !dryRun {
-			dest := upstream.ExpandPath(entry.Dest)
-			if err := os.WriteFile(dest, []byte(rep.AfterMD), 0o644); err != nil {
+			written, err := writeFileIfChanged(dest, []byte(finalMD))
+			if err != nil {
 				return err
+			}
+			if !written {
+				fmt.Printf("UNCHANGED %s (content identical; skipped write)\n", name)
 			}
 			entry.ETag = fetched.ETag
 			entry.LastModified = fetched.LastModified
 			entry.UpstreamSHA256 = fetched.SHA256
-			entry.CleanSHA256 = upstream.SHA256Hex(rep.AfterMD)
+			entry.CleanSHA256 = upstream.SHA256Hex(finalMD)
 			entry.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
 			lf.Skills[name] = entry
 		}
