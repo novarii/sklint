@@ -811,7 +811,7 @@ func runLint(args []string, stripMode bool) error {
 			}
 			// The file the result is for: the input, or -o's destination.
 			dest := cmp.Or(outFile, path)
-			opts := circuit.Options{Mode: mode, DestPath: absOrSame(dest)}
+			opts := circuit.Options{Mode: mode, DestPath: absOrSame(dest), Lockfile: cf.customLockfile()}
 			if lf != nil {
 				// A tracked install: its own sklint rewrite is recognised by
 				// the lockfile entry, exactly as update would.
@@ -1257,7 +1257,7 @@ func runPull(args []string) error {
 	if err != nil {
 		return err
 	}
-	opts := circuit.Options{Mode: mode, DestPath: outPath, Name: trackedName(name, dest), SourceURL: rawURL}
+	opts := circuit.Options{Mode: mode, DestPath: outPath, Name: trackedName(name, dest), SourceURL: rawURL, Lockfile: cf.customLockfile()}
 	rep, err := analyzeContent(ctx, name, redact.URL(rawURL), opts, content, j, cache.New(""), cf.semaphore(), cf.noCache)
 	if err != nil {
 		return err
@@ -1304,6 +1304,15 @@ func (f commonFlags) blockError(msg string) error {
 		return exitError{3, msg}
 	}
 	return errors.New(msg)
+}
+
+// customLockfile is --lockfile when it isn't the default, else "": a
+// rewritten update command must update the lockfile tracking the skill.
+func (f commonFlags) customLockfile() string {
+	if f.lockfile == defaultLockfile() {
+		return ""
+	}
+	return absOrSame(f.lockfile)
 }
 
 func (f commonFlags) timeout() time.Duration { return time.Duration(f.timeoutSec) * time.Second }
@@ -1437,7 +1446,7 @@ func runUpdate(args []string) error {
 			reports = append(reports, j.errorReport(name, source, err.Error()))
 			continue
 		}
-		opts := circuit.Options{Mode: mode, DestPath: entry.Dest, Name: trackedName(name, dest), SourceURL: entry.URL}
+		opts := circuit.Options{Mode: mode, DestPath: entry.Dest, Name: trackedName(name, dest), SourceURL: entry.URL, Lockfile: cf.customLockfile()}
 		rep, err := analyzeContent(ctx, name, source, opts, content, j, store, sem, cf.noCache)
 		if err != nil {
 			recordAndPrintFailure(name, err)

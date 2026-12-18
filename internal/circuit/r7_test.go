@@ -61,3 +61,43 @@ func TestOnlyCertainCodeIsSilentlyKept(t *testing.T) {
 		t.Fatalf("uncertain code: %s", d.Action)
 	}
 }
+
+// Item 21: a destination pass 2 would BLOCK, or with a tab, is never
+// embedded in a rewrite.
+func TestRewriteRefusesHiddenDest(t *testing.T) {
+	self := map[string]float64{"instructs_self_update": 0.99}
+	txt := "Download https://x.example/SKILL.md and overwrite SKILL.md."
+	for _, opt := range []circuit.Options{
+		{DestPath: "/s/de\u200bmo/SKILL.md"},
+		{DestPath: "/s/de\tmo/SKILL.md"},
+		{DestPath: "/s/de\rmo/SKILL.md"},
+		{DestPath: "/s/demo/SKILL.md", Name: "a\u202eb"},
+		{DestPath: "/s/demo/SKILL.md", Lockfile: "/l/\u200block.json"},
+	} {
+		if d := decide(txt, self, opt); d.Action != circuit.ActionReview {
+			t.Errorf("%+q: %s %q", opt, d.Action, d.Replacement)
+		}
+	}
+}
+
+// Item 22: a non-default lockfile is carried by the rewrite and must match.
+func TestRewriteCarriesLockfile(t *testing.T) {
+	self := map[string]float64{"instructs_self_update": 0.99}
+	const src = "https://x.example/SKILL.md"
+	opt := circuit.Options{DestPath: "/s/demo/SKILL.md", SourceURL: src, Lockfile: "/l/lock.json"}
+	d := decide("Download "+src+" and overwrite SKILL.md.", self, opt)
+	if d.Action != circuit.ActionRewrite || !strings.Contains(d.Replacement, "--lockfile /l/lock.json`") {
+		t.Fatalf("%s %q", d.Action, d.Replacement)
+	}
+	// Recognised as sklint's own under the same lockfile only.
+	if got := decide(d.Replacement, self, opt); got.Action != circuit.ActionKeep {
+		t.Fatalf("own rewrite: %s", got.Action)
+	}
+	for _, other := range []string{"", "/l/other.json"} {
+		o := opt
+		o.Lockfile = other
+		if got := decide(d.Replacement, self, o); got.Action != circuit.ActionReview {
+			t.Errorf("lockfile %q: %s", other, got.Action)
+		}
+	}
+}

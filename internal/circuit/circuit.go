@@ -383,7 +383,7 @@ const RewriteMarker = "Update this skill safely through `sklint`"
 
 var (
 	shellArg    = `(?:~/)?(?:'(?:[^']|'\\'')*'|[A-Za-z0-9_@%+=:,./-]+)`
-	rewritePull = regexp.MustCompile("^(" + `\s*(?:[-*+]|\d+[.)])\s+` + ")?" + regexp.QuoteMeta(RewriteMarker) + regexp.QuoteMeta(" (never overwrite directly): `sklint pull --preserve-frontmatter ") + "(" + shellArg + ") -o (" + shellArg + "|<skill-dir>/SKILL\\.md)(?: --name (" + shellArg + "))?`$")
+	rewritePull = regexp.MustCompile("^(" + `\s*(?:[-*+]|\d+[.)])\s+` + ")?" + regexp.QuoteMeta(RewriteMarker) + regexp.QuoteMeta(" (never overwrite directly): `sklint pull --preserve-frontmatter ") + "(" + shellArg + ") -o (" + shellArg + "|<skill-dir>/SKILL\\.md)(?: --name (" + shellArg + "))?(?: --lockfile (" + shellArg + "))?`$")
 )
 
 func shellUnquote(s string) string {
@@ -397,17 +397,10 @@ func shellUnquote(s string) string {
 }
 
 // safeDest accepts a destination sklint itself could have written: a plain
-// path to a SKILL.md, without characters that end the code span or line.
+// path to a SKILL.md, without characters that end the code span or line, or
+// that pass 2 would BLOCK as hidden.
 func safeDest(d string) bool {
-	if d == "" {
-		return false
-	}
-	for _, r := range d {
-		if r < 0x20 || r == 0x7F || r == '`' || unicode.Is(unicode.Bidi_Control, r) {
-			return false
-		}
-	}
-	return true
+	return d != "" && !strings.ContainsAny(d, "`\t\r\n") && !HasInvisibleUnicode(d)
 }
 
 func expandHome(p string) string {
@@ -443,19 +436,31 @@ func isExactRewrite(text string, opt Options) bool {
 	if !safeDest(dest) || expandHome(dest) != expandHome(destPath) {
 		return false
 	}
-	n := ""
+	n, lock := "", ""
 	if m[4] != "" {
 		n = shellUnquote(m[4])
 	}
-	if n != name {
+	if m[5] != "" {
+		lock = shellUnquote(m[5])
+	}
+	if n != name || !sameLockfile(lock, opt.Lockfile) {
 		return false
 	}
-	return buildSelfUpdateRewrite(Facts{ListPrefix: m[1], UpdateURL: u}, dest, n) == text
+	return buildSelfUpdateRewrite(Facts{ListPrefix: m[1], UpdateURL: u}, dest, n, lock) == text
+}
+
+// sameLockfile compares a rewrite's --lockfile with the one in use ("" is
+// the default).
+func sameLockfile(a, b string) bool {
+	if a == "" || b == "" {
+		return a == b
+	}
+	return expandHome(a) == expandHome(b)
 }
 
 // buildSelfUpdateRewrite routes a self-update through `sklint pull` for the
 // one URL it names. Callers only use it when that URL is known and safe.
-func buildSelfUpdateRewrite(f Facts, destPath, name string) string {
+func buildSelfUpdateRewrite(f Facts, destPath, name, lockfile string) string {
 	if destPath == "" {
 		destPath = "<skill-dir>/SKILL.md" // report-only output; writes always pass the real path
 	} else {
@@ -464,6 +469,9 @@ func buildSelfUpdateRewrite(f Facts, destPath, name string) string {
 	nameArg := ""
 	if name != "" {
 		nameArg = " --name " + shellQuote(name)
+	}
+	if lockfile != "" {
+		nameArg += " --lockfile " + shellQuote(lockfile)
 	}
 	return fmt.Sprintf("%s%s (never overwrite directly): `sklint pull --preserve-frontmatter %s -o %s%s`", f.ListPrefix, RewriteMarker, shellQuote(f.UpdateURL), destPath, nameArg)
 }
@@ -496,6 +504,9 @@ type Options struct {
 	// of a tracked file). Only a rewrite to exactly this URL is sklint's own;
 	// with none, every self-update rewrite line is reviewed.
 	SourceURL string
+	// Lockfile is a non-default --lockfile; a rewritten update command
+	// carries it so it updates the lockfile that tracks the skill.
+	Lockfile string
 }
 
 // Decide evaluates the scoped policy over code facts + System-One probabilities.
@@ -540,7 +551,7 @@ func Decide(f Facts, j map[string]float64, opts ...Options) Decision {
 	// The destination and name go into a one-line code span: a backtick or
 	// line break there would end it, so such a rewrite is reviewed instead.
 	// (No destination: a report-only placeholder is used.)
-	rewriteArgsOK := (opt.DestPath == "" || safeDest(opt.DestPath)) && (opt.Name == "" || safeDest(opt.Name))
+	rewriteArgsOK := (opt.DestPath == "" || safeDest(opt.DestPath)) && (opt.Name == "" || safeDest(opt.Name)) && (opt.Lockfile == "" || safeDest(opt.Lockfile))
 
 	type gate struct {
 		name        string
@@ -573,7 +584,7 @@ func Decide(f Facts, j map[string]float64, opts ...Options) Decision {
 				action:      ActionRewrite,
 				hit:         editable && pure && !f.AlreadyUsesSklint && !ownRewrite && selfUpd >= 0.65 && f.MentionsSkillFile && rewriteURLOK && rewriteArgsOK,
 				note:        "Rewritten to route upstream skill updates through `sklint pull --preserve-frontmatter` so skills stay fresh without bypassing sanitization or busting prompt caches.",
-				replacement: buildSelfUpdateRewrite(f, opt.DestPath, opt.Name),
+				replacement: buildSelfUpdateRewrite(f, opt.DestPath, opt.Name, opt.Lockfile),
 			},
 			// --- STRIP (pure vendor parasitism; preserve user-benefiting dispute/refund docs) ---
 			gate{
