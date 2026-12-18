@@ -288,10 +288,12 @@ func runCache(args []string) error {
 }
 
 // resolveSkillFiles lists the SKILL.md files under the targets. Symlinked
-// skill directories are followed (once each, cycles included). Inside a
-// directory scan, a SKILL.md that is a symlink to a file outside that
-// directory, or not a regular file, is skipped with a warning: auditing an
-// untrusted checkout must not read (or send to the judge) unrelated files.
+// skill directories directly in a scanned directory are followed (once each,
+// cycles included); deeper directory links must stay inside the directory
+// being walked. Inside a directory scan, a SKILL.md that is a symlink to a
+// file outside its own skill directory, or not a regular file, is skipped
+// with a warning: auditing an untrusted checkout must not read (or send to
+// the judge) unrelated files.
 func resolveSkillFiles(targets []string) ([]string, error) {
 	files, _, err := resolveSkillFilesSkipped(targets)
 	return files, err
@@ -302,7 +304,7 @@ func resolveSkillFiles(targets []string) ([]string, error) {
 func resolveSkillFilesSkipped(targets []string) ([]string, []string, error) {
 	var files, skipped []string
 	skip := func(format, shown string) {
-		msg := fmt.Sprintf(strings.TrimSuffix(strings.TrimPrefix(format, "sklint: "), "\n"), render.Safe(shown))
+		msg := fmt.Sprintf(format, render.Safe(shown))
 		fmt.Fprintln(os.Stderr, "sklint: "+msg)
 		skipped = append(skipped, msg)
 	}
@@ -318,8 +320,13 @@ func resolveSkillFilesSkipped(targets []string) ([]string, []string, error) {
 			files = append(files, p)
 		}
 	}
-	var walk func(display, scanRoot string) error
-	walk = func(display, scanRoot string) error {
+	// walk scans display (resolved to its real path). bound is the directory
+	// links must stay inside: the scanned directory, or a linked skill
+	// directory's own real path once we followed it out of there. top marks
+	// the scanned directory itself, whose direct children may link anywhere
+	// (the `npx skills add` layout).
+	var walk func(display, bound string, top bool) error
+	walk = func(display, bound string, top bool) error {
 		real, err := filepath.EvalSymlinks(display)
 		if err != nil {
 			return err
@@ -334,6 +341,7 @@ func resolveSkillFilesSkipped(targets []string) ([]string, []string, error) {
 			}
 			rel, _ := filepath.Rel(real, p)
 			shown := filepath.Join(display, rel)
+			isSkillMD := strings.EqualFold(d.Name(), "SKILL.md")
 			if d.IsDir() {
 				if p != real && (d.Name() == ".git" || d.Name() == "node_modules" || d.Name() == "__pycache__") {
 					return filepath.SkipDir
@@ -345,35 +353,51 @@ func resolveSkillFilesSkipped(targets []string) ([]string, []string, error) {
 				}
 				return nil
 			}
+			inTop := top && filepath.Dir(p) == real
 			if d.Type()&os.ModeSymlink != 0 {
 				fi, err := os.Stat(p)
 				if err != nil {
-					skip("sklint: skipping broken symlink %s\n", shown)
+					// A broken SKILL.md, or a broken linked skill directory in
+					// the scanned directory, is a skill we could not audit.
+					// Other dangling links (assets, .venv) don't matter.
+					if isSkillMD || inTop {
+						skip("skipping broken symlink %s", shown)
+					}
 					return nil
 				}
 				if fi.IsDir() {
-					// Skills installed as symlinked directories sit directly in
-					// the scanned directory; deeper links must stay inside it.
 					target, terr := filepath.EvalSymlinks(p)
-					if (real == scanRoot && filepath.Dir(p) == real) || (terr == nil && within(target, scanRoot)) {
-						return walk(shown, scanRoot)
+					if terr != nil {
+						return nil
+					}
+					if within(target, bound) {
+						return walk(shown, bound, false)
+					}
+					if inTop {
+						// An installed skill linked from elsewhere: followed,
+						// but said out loud, and its own links stay inside it.
+						fmt.Fprintf(os.Stderr, "sklint: following %s -> %s (outside the scanned directory)\n", render.Safe(shown), render.Safe(target))
+						return walk(shown, target, false)
 					}
 					fmt.Fprintf(os.Stderr, "sklint: not following %s (directory symlink leaving the scanned directory)\n", render.Safe(shown))
 					return nil
 				}
 			}
-			if !strings.EqualFold(d.Name(), "SKILL.md") {
+			if !isSkillMD {
 				return nil
 			}
 			fi, err := os.Stat(p)
 			if err != nil || !fi.Mode().IsRegular() {
-				skip("sklint: skipping %s (not a regular file)\n", shown)
+				skip("skipping %s (not a regular file)", shown)
 				return nil
 			}
 			if d.Type()&os.ModeSymlink != 0 {
+				// It must point inside its own skill directory, not merely
+				// inside the scan (evil/SKILL.md -> ../../.env).
 				target, err := filepath.EvalSymlinks(p)
-				if err != nil || !within(target, real) {
-					skip("sklint: skipping %s (symlink to a file outside the skill directory; pass it explicitly to audit it)\n", shown)
+				skillDir, derr := filepath.EvalSymlinks(filepath.Dir(p))
+				if err != nil || derr != nil || !within(target, skillDir) {
+					skip("skipping %s (symlink to a file outside the skill directory; pass it explicitly to audit it)", shown)
 					return nil
 				}
 			}
@@ -398,7 +422,7 @@ func resolveSkillFilesSkipped(targets []string) ([]string, []string, error) {
 		if err != nil {
 			return nil, nil, err
 		}
-		if err := walk(t, root); err != nil {
+		if err := walk(t, root, true); err != nil {
 			return nil, nil, err
 		}
 	}

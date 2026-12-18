@@ -74,3 +74,77 @@ func TestUpdateNeverLeaksSignedURL(t *testing.T) {
 		}
 	}
 }
+
+// captureStderr runs fn with os.Stderr redirected and returns what it wrote.
+func captureStderr(t *testing.T, fn func()) string {
+	t.Helper()
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := os.Stderr
+	os.Stderr = w
+	done := make(chan string)
+	go func() {
+		b, _ := io.ReadAll(r)
+		done <- string(b)
+	}()
+	defer func() { os.Stderr = old }()
+	fn()
+	w.Close()
+	os.Stderr = old
+	return <-done
+}
+
+func TestScanSymlinkPolicy(t *testing.T) {
+	dir := t.TempDir()
+	skills := filepath.Join(dir, "skills")
+	mk := func(p, body string) {
+		_ = os.MkdirAll(filepath.Dir(p), 0o755)
+		if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Item 2: a SKILL.md linking elsewhere inside the scan root is skipped.
+	mk(filepath.Join(skills, ".env"), "TOKEN=x\n")
+	_ = os.MkdirAll(filepath.Join(skills, "evil"), 0o755)
+	_ = os.Symlink(filepath.Join("..", ".env"), filepath.Join(skills, "evil", "SKILL.md"))
+	// Item 3: broken asset links are ignored; a broken SKILL.md is not.
+	mk(filepath.Join(skills, "ok", "SKILL.md"), "# ok\n")
+	_ = os.Symlink(filepath.Join(dir, "nope"), filepath.Join(skills, "ok", "asset.png"))
+	_ = os.MkdirAll(filepath.Join(skills, "ok", ".venv"), 0o755)
+	_ = os.Symlink(filepath.Join(dir, "nope"), filepath.Join(skills, "ok", ".venv", "python"))
+	_ = os.MkdirAll(filepath.Join(skills, "gone"), 0o755)
+	_ = os.Symlink(filepath.Join(dir, "nope"), filepath.Join(skills, "gone", "skill.md"))
+	_ = os.Symlink(filepath.Join(dir, "nope-dir"), filepath.Join(skills, "brokenlink"))
+	// Item 4: a linked external skill dir is followed with a note, and its
+	// own links that stay inside it are allowed.
+	ext := filepath.Join(dir, "store", "ext")
+	mk(filepath.Join(ext, "real", "SKILL.md"), "# ext\n")
+	_ = os.Symlink(filepath.Join(ext, "real", "SKILL.md"), filepath.Join(ext, "SKILL.md"))
+	_ = os.Symlink(ext, filepath.Join(skills, "ext"))
+
+	var files, skipped []string
+	var err error
+	stderr := captureStderr(t, func() { files, skipped, err = resolveSkillFilesSkipped([]string{skills}) })
+	if err != nil {
+		t.Fatal(err)
+	}
+	joined := strings.Join(files, "\n")
+	if strings.Contains(joined, "evil") {
+		t.Fatalf("symlink to a file outside its skill dir scanned: %v", files)
+	}
+	if !strings.Contains(joined, filepath.Join("ok", "SKILL.md")) || !strings.Contains(joined, filepath.Join("ext", "SKILL.md")) {
+		t.Fatalf("missing skills: %v", files)
+	}
+	sk := strings.Join(skipped, "\n")
+	if strings.Contains(sk, "asset.png") || strings.Contains(sk, "python") {
+		t.Fatalf("asset link counted as a skipped skill: %v", skipped)
+	}
+	if !strings.Contains(sk, "skill.md") || !strings.Contains(sk, "brokenlink") || !strings.Contains(sk, "evil") || len(skipped) != 3 {
+		t.Fatalf("skipped: %v", skipped)
+	}
+	if !strings.Contains(stderr, "sklint: following "+filepath.Join(skills, "ext")+" -> ") || !strings.Contains(stderr, "(outside the scanned directory)") {
+		t.Fatalf("no follow note:\n%s", stderr)
+	}
+}
