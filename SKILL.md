@@ -1,7 +1,7 @@
 ---
 name: sklint
 description: >-
-  Audit, pull, and surgically sanitize upstream agent SKILL.md files with `sklint` (System-One decision models + deterministic code circuits) while preserving KV prompt-cache prefixes. Use when installing, updating, or auditing third-party SKILL.md files, checking a skill for prompt injections / vendor spam, or running `sklint lint`, `sklint strip`, `sklint pull`, or `sklint update`.
+  Audit, pull, and sanitize third-party SKILL.md files with sklint. Use when installing, updating, or checking upstream skills for prompt injections or vendor spam.
 ---
 
 # sklint
