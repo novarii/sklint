@@ -6,6 +6,7 @@ import (
 	"flag"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -224,5 +225,58 @@ func TestStripOutputEmptyInputKeepsPopulatedDest(t *testing.T) {
 	})
 	if err != nil {
 		t.Fatalf("new destination: %v", err)
+	}
+}
+
+// Item 11: relative targets and absolute symlink targets compare as one
+// kind of path.
+func TestScanMixesRelativeAndAbsolute(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlinks")
+	}
+	dir, _ := filepath.EvalSymlinks(t.TempDir())
+	t.Chdir(dir)
+	t.Setenv("SKLINT_CACHE_DIR", filepath.Join(dir, "cache"))
+	// (a) SKILL.md -> absolute link to a file in its own skill directory.
+	_ = os.MkdirAll("skills/demo", 0o755)
+	_ = os.WriteFile("skills/demo/real.md", []byte("Run `demo`.\n"), 0o644)
+	_ = os.Symlink(filepath.Join(dir, "skills/demo/real.md"), "skills/demo/SKILL.md")
+	// (b) an absolute symlink to a directory inside the root.
+	_ = os.MkdirAll("skills/nested/inner", 0o755)
+	_ = os.WriteFile("skills/nested/inner/SKILL.md", []byte("Inner.\n"), 0o644)
+	_ = os.MkdirAll("skills/pack", 0o755)
+	_ = os.Symlink(filepath.Join(dir, "skills/nested"), "skills/pack/link")
+	_ = os.MkdirAll("skills/other", 0o755)
+	_ = os.WriteFile("skills/other/SKILL.md", []byte("Other.\n"), 0o644)
+	found, err := scanSkills([]string{"skills"})
+	if err != nil || len(found.skipped) != 0 {
+		t.Fatalf("scan: %v skipped %v", err, found.skipped)
+	}
+	var shown []string
+	for _, f := range found.files {
+		shown = append(shown, f.shown)
+	}
+	got := strings.Join(shown, ",")
+	if !strings.Contains(got, "skills/demo/SKILL.md") || !strings.Contains(got, "inner/SKILL.md") {
+		t.Fatalf("files: %v", shown)
+	}
+	// (c) one file by a relative and an absolute name: once, no hard-link refusal.
+	found, err = scanSkills([]string{"skills/other/SKILL.md", filepath.Join(dir, "skills/other/SKILL.md")})
+	if err != nil || len(found.files) != 1 || len(found.hardLinks) != 0 {
+		t.Fatalf("same file twice: %v %+v", err, found)
+	}
+	_ = os.Symlink(filepath.Join(dir, "skills/other"), "alias")
+	found, err = scanSkills([]string{"skills/other", "alias"})
+	if err != nil || len(found.files) != 1 || len(found.hardLinks) != 0 {
+		t.Fatalf("alias: %v %+v", err, found)
+	}
+	// Genuine hard links are still reported.
+	_ = os.MkdirAll("hl/a", 0o755)
+	_ = os.MkdirAll("hl/b", 0o755)
+	_ = os.WriteFile("hl/a/SKILL.md", []byte("A.\n"), 0o644)
+	if err := os.Link("hl/a/SKILL.md", "hl/b/SKILL.md"); err == nil {
+		if found, _ = scanSkills([]string{"hl"}); len(found.hardLinks) != 1 {
+			t.Fatalf("hard links: %+v", found)
+		}
 	}
 }

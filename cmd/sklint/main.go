@@ -364,9 +364,9 @@ func scanSkills(targets []string) (scanResult, error) {
 	}
 	var seenInfo []seen
 	add := func(p, shown string) {
-		real, err := filepath.EvalSymlinks(p)
+		real, err := absReal(p)
 		if err != nil {
-			real = p
+			real = upstream.Canonical(p)
 		}
 		if seenFile[real] {
 			return
@@ -395,7 +395,7 @@ func scanSkills(targets []string) (scanResult, error) {
 	// children may link anywhere (the `npx skills add` layout).
 	var walk func(dir, display, bound string, top bool) error
 	walk = func(dir, display, bound string, top bool) error {
-		real, err := filepath.EvalSymlinks(dir)
+		real, err := absReal(dir)
 		if err != nil {
 			return err
 		}
@@ -419,7 +419,7 @@ func scanSkills(targets []string) (scanResult, error) {
 					return filepath.SkipDir
 				}
 				if p != real {
-					if rp, err := filepath.EvalSymlinks(p); err == nil {
+					if rp, err := absReal(p); err == nil {
 						seenDir[rp] = true
 					}
 				}
@@ -438,7 +438,7 @@ func scanSkills(targets []string) (scanResult, error) {
 					return nil
 				}
 				if fi.IsDir() {
-					target, terr := filepath.EvalSymlinks(p)
+					target, terr := absReal(p)
 					if terr != nil {
 						return nil
 					}
@@ -466,8 +466,8 @@ func scanSkills(targets []string) (scanResult, error) {
 			if d.Type()&os.ModeSymlink != 0 {
 				// It must point inside its own skill directory, not merely
 				// inside the scan (evil/SKILL.md -> ../../.env).
-				target, err := filepath.EvalSymlinks(p)
-				skillDir, derr := filepath.EvalSymlinks(filepath.Dir(p))
+				target, err := absReal(p)
+				skillDir, derr := absReal(filepath.Dir(p))
 				if err != nil || derr != nil || !within(target, skillDir) {
 					skip("skipping %s (symlink to a file outside the skill directory; pass it explicitly to audit it)", shown)
 					return nil
@@ -490,7 +490,7 @@ func scanSkills(targets []string) (scanResult, error) {
 			add(t, t) // named explicitly: trusted, symlink or not
 			continue
 		}
-		root, err := filepath.EvalSymlinks(t)
+		root, err := absReal(t)
 		if err != nil {
 			return res, err
 		}
@@ -501,6 +501,21 @@ func scanSkills(targets []string) (scanResult, error) {
 	}
 	slices.SortFunc(res.files, func(a, b skillFile) int { return strings.Compare(a.shown, b.shown) })
 	return res, nil
+}
+
+// absReal is p's real path, always absolute: EvalSymlinks keeps a relative
+// path relative unless a link on the way is absolute, and the two kinds
+// never compare equal. The working directory is attached, not joined:
+// Join (and Abs) would collapse `link/..` before the link is resolved.
+func absReal(p string) (string, error) {
+	if !filepath.IsAbs(p) {
+		wd, err := os.Getwd()
+		if err != nil {
+			return "", err
+		}
+		p = wd + string(filepath.Separator) + p
+	}
+	return filepath.EvalSymlinks(p)
 }
 
 // within reports whether path p lies inside directory dir.
