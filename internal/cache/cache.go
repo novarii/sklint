@@ -2,6 +2,7 @@ package cache
 
 import (
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"os"
@@ -22,8 +23,9 @@ type Entry struct {
 // FormatVersion is bumped whenever how answers are validated changes, so
 // entries written under looser rules are never reused. f2: answers must be
 // complete (an older build cached missing answers as 0). f3: no key may
-// repeat anywhere in a reply or entry. f4: nor repeat but for case.
-const FormatVersion = "f4"
+// repeat anywhere in a reply or entry. f4: nor repeat but for case. f5:
+// "answers" and "nouls" must agree; key fields are length-prefixed.
+const FormatVersion = "f5"
 
 // namespace is sklint's own directory under the cache root; cache clear
 // removes only this, so a shared root (SKLINT_CACHE_DIR) is safe.
@@ -65,8 +67,9 @@ var sanitize = strings.NewReplacer("/", "_", "\\", "_", ":", "_", " ", "_").Repl
 
 func Key(provider, model string, b markdown.Block) string {
 	h := sha256.New()
-	// Fields are streamed into the hash, NUL-separated, in this fixed order.
-	for i, field := range [...]string{
+	// Fields are streamed into the hash, each after its length, in this
+	// fixed order: no byte inside a field can pass for a boundary.
+	for _, field := range [...]string{
 		FormatVersion + circuit.QuestionsVersion,
 		provider,
 		model,
@@ -76,9 +79,7 @@ func Key(provider, model string, b markdown.Block) string {
 		string(b.Kind),
 		b.Text,
 	} {
-		if i > 0 {
-			h.Write([]byte{0})
-		}
+		h.Write(binary.BigEndian.AppendUint64(nil, uint64(len(field))))
 		h.Write([]byte(field))
 	}
 	return hex.EncodeToString(h.Sum(nil))

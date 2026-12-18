@@ -15,6 +15,7 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -271,18 +272,55 @@ func New(cfg Config) (Judge, error) {
 		client:     client,
 		maxRetries: cfg.MaxRetries,
 	}
+	var j Judge
 	switch spec.Driver {
 	case "systemone":
-		return &SystemOneJudge{b}, nil
+		j = &SystemOneJudge{b}
 	case "gemini":
-		return &GeminiJudge{b}, nil
+		j = &GeminiJudge{b}
 	case "openai":
-		return &OpenAIDecisionsJudge{b}, nil
+		j = &OpenAIDecisionsJudge{b}
 	case "openai-compat":
-		return &OpenAICompatJudge{b}, nil
+		j = &OpenAICompatJudge{b}
 	default:
 		return nil, fmt.Errorf("unsupported driver %q", spec.Driver)
 	}
+	return redacting{j, secrets(apiKey)}, nil
+}
+
+// minSecretLen: shorter values are no real key, and replacing them would
+// garble every message.
+const minSecretLen = 4
+
+// secrets lists the configured key and every provider key env var's value.
+func secrets(apiKey string) []string {
+	out := []string{apiKey}
+	for _, p := range BuiltinProviders {
+		out = append(out, strings.TrimSpace(os.Getenv(p.EnvKey)))
+	}
+	return slices.DeleteFunc(out, func(s string) bool { return len(s) < minSecretLen })
+}
+
+// redacting wraps a judge so no error it returns carries an API key: a
+// provider may echo the key it was sent ("Invalid API key: ...").
+type redacting struct {
+	Judge
+	secrets []string
+}
+
+func (r redacting) Evaluate(ctx context.Context, b markdown.Block, qs []circuit.Question) (Result, error) {
+	res, err := r.Judge.Evaluate(ctx, b, qs)
+	if err == nil {
+		return res, nil
+	}
+	msg := err.Error()
+	for _, s := range r.secrets {
+		msg = strings.ReplaceAll(msg, s, "[redacted]")
+	}
+	if msg != err.Error() {
+		return res, errors.New(msg)
+	}
+	return res, err
 }
 
 // errRedirect: the judge answered with a redirect. Judge POSTs carry API

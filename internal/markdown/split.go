@@ -4,6 +4,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"unicode"
 )
 
 type BlockKind string
@@ -236,8 +237,10 @@ func flowScalar(s string, key bool) (string, string, bool) {
 				continue
 			}
 			if s[i] == '"' {
+				// An escape may decode to a control character (\u0000, \e):
+				// such metadata is not the simple subset.
 				v, err := strconv.Unquote(s[:i+1])
-				return v, s[i+1:], err == nil
+				return v, s[i+1:], err == nil && !strings.ContainsFunc(v, unicode.IsControl)
 			}
 		}
 		return "", "", false

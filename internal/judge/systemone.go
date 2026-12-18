@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 
 	"github.com/novarii/sklint/internal/circuit"
 	"github.com/novarii/sklint/internal/jsonx"
@@ -46,6 +47,8 @@ type sysOneAnswerEntry struct {
 	Noul *float64 `json:"noul"`
 }
 
+func sameNoul(a, b *float64) bool { return a == nil && b == nil || a != nil && b != nil && *a == *b }
+
 func nouls(src map[string]sysOneAnswerEntry) map[string]*float64 {
 	got := make(map[string]*float64, len(src))
 	for id, a := range src {
@@ -69,8 +72,12 @@ func (j *SystemOneJudge) Evaluate(ctx context.Context, b markdown.Block, qs []ci
 		return Result{}, err
 	}
 	src := resp.Answers
-	if len(src) == 0 {
+	switch {
+	case len(src) == 0:
 		src = resp.Nouls
+	case len(resp.Nouls) > 0 && !maps.EqualFunc(nouls(resp.Answers), nouls(resp.Nouls), sameNoul):
+		// Two answer sets that disagree: neither is the answer.
+		return Result{}, fmt.Errorf("%s response has \"answers\" and \"nouls\" that disagree", j.provider)
 	}
 	return j.result(qs, nouls(src), resp.Model)
 }
