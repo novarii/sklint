@@ -510,14 +510,21 @@ func analyzeContent(ctx context.Context, label, source string, opts circuit.Opti
 		// pass (their lines refer to that pass's text). A REVIEW already
 		// reported for the same text is the same finding; any edit a later
 		// pass makes (STRIP, REWRITE, BLOCK) is new and always counted.
-		reviewed := map[string]bool{}
+		// A rewrite this run made itself is not a new self-update to review.
+		reviewed, ours := map[string]bool{}, map[string]bool{}
 		for _, it := range rep.Items {
-			if it.Decision.Action == circuit.ActionReview {
+			switch it.Decision.Action {
+			case circuit.ActionReview:
 				reviewed[it.Block.Text] = true
+			case circuit.ActionRewrite:
+				ours[strings.TrimSpace(it.Decision.Replacement)] = true
 			}
 		}
 		for _, it := range next.Items {
 			if it.Decision.Action == circuit.ActionKeep || (it.Decision.Action == circuit.ActionReview && reviewed[it.Block.Text]) {
+				continue
+			}
+			if it.Decision.Action == circuit.ActionReview && it.Decision.Rule == "g_review_self_upd" && ours[strings.TrimSpace(it.Block.Text)] {
 				continue
 			}
 			it.Pass = pass + 1
