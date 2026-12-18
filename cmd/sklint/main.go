@@ -172,7 +172,7 @@ func newLazyJudge(cf commonFlags) (*lazyJudge, error) {
 			Model:      mod,
 			BaseURL:    cf.baseURL,
 			APIKey:     cf.apiKey,
-			Timeout:    time.Duration(cf.timeoutSec) * time.Second,
+			Timeout:    cf.timeout(),
 			MaxRetries: cf.maxRetries,
 		},
 	}, nil
