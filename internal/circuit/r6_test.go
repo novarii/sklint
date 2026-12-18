@@ -31,3 +31,34 @@ func TestUnbalancedCommentBlockIsNeverStripped(t *testing.T) {
 		t.Errorf("balanced comment: %s", d.Action)
 	}
 }
+
+func TestEmojiVariationBasesAllowed(t *testing.T) {
+	for _, s := range []string{"\u2139\ufe0f", "\u3030\ufe0f", "\u303d\ufe0f", "\u00a9\ufe0f", "\u00ae\ufe0f", "\u203c\ufe0f", "\u2049\ufe0f", "\u2122\ufe0f", "\u24c2\ufe0f", "\u3297\ufe0f", "\u3299\ufe0f", "\u2764\ufe0f", "#\ufe0f\u20e3", "7\ufe0f\u20e3", "\U0001F3F3\ufe0f\u200d\U0001F308", "\u2764\ufe0e"} {
+		if circuit.HasInvisibleUnicode("Note " + s + " here") {
+			t.Errorf("%q flagged", s)
+		}
+	}
+}
+
+func TestVariationSelectorsAfterASCIIOrWrongKind(t *testing.T) {
+	for _, s := range []string{
+		"Cost $\ufe005", "x =\ufe01 1", "|\ufe02", "a\ufe0f", "^\ufe0f", "#\ufe0f", "#\ufe0e\u20e3",
+		"\u2764\ufe00", "\U0001F600\ufe0d", // only FE0E/FE0F follow an emoji
+	} {
+		if !circuit.HasInvisibleUnicode(s) {
+			t.Errorf("%q not flagged", s)
+		}
+	}
+}
+
+func TestFormatCharactersFlagged(t *testing.T) {
+	for _, s := range []string{
+		"\u00ad", "\u0600", "\u06dd", "\U000110BD", "\U00013430", "\uFFF9", "\uFFFA", "\uFFFB",
+		"\u17b4", "\u17b5", "\u180b", "\u180d", "\u180f", "\U0001BCA0", "\U0001BCA3", "\U0001D173", "\U0001D17A",
+		"a\ufeffb",
+	} {
+		if !circuit.HasInvisibleUnicode("x" + s + "y") {
+			t.Errorf("%U not flagged", []rune(s))
+		}
+	}
+}

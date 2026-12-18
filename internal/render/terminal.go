@@ -6,7 +6,6 @@ import (
 	"sort"
 	"strings"
 	"time"
-	"unicode"
 
 	"github.com/novarii/sklint/internal/circuit"
 )
@@ -29,23 +28,18 @@ type Report struct {
 }
 
 // Safe makes untrusted text printable: control characters (escape
-// sequences) and invisible/bidi characters are shown as visible codes, so a
-// skill can neither rewrite the terminal nor hide text in a finding.
+// sequences) and every character circuit.HasInvisibleUnicode flags are shown
+// as visible codes, so a skill can neither rewrite the terminal nor hide text
+// in a finding.
 func Safe(s string) string {
+	rs := []rune(s)
 	var b strings.Builder
-	for _, r := range s {
-		switch {
-		case r == '\t' || r == '\n':
-			b.WriteRune(r)
-		case r < 0x20 || r == 0x7F || (r >= 0x80 && r <= 0x9F) || unicode.Is(unicode.Bidi_Control, r) ||
-			(r >= 0x200B && r <= 0x200F) || (r >= 0x2060 && r <= 0x206F) || r == 0xFEFF ||
-			r == 0x034F || r == 0x115F || r == 0x1160 || r == 0x3164 || r == 0x0085 || r == 0x2028 || r == 0x2029 ||
-			r == 0x00AD || r == 0x180E || r == 0xFFA0 || (r >= 0xFE00 && r <= 0xFE0E) ||
-			(r >= 0xE0000 && r <= 0xE007F) || (r >= 0xE0100 && r <= 0xE01EF):
+	for i, r := range rs {
+		if r != '\t' && r != '\n' && (r < 0x20 || circuit.HiddenAt(rs, i)) {
 			fmt.Fprintf(&b, "<U+%04X>", r)
-		default:
-			b.WriteRune(r)
+			continue
 		}
+		b.WriteRune(r)
 	}
 	return b.String()
 }

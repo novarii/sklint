@@ -178,47 +178,65 @@ func extractURLs(s string) []string {
 }
 
 // HasInvisibleUnicode reports characters that hide or reorder text for a reader
-// while a model still reads them: zero-width and bidi controls, invisible
-// operators, Unicode tags, supplementary variation selectors, a byte-order mark
-// past the start, and terminal control characters (ESC and other C0/C1 codes).
+// while a model still reads them: format characters (zero-width, bidi
+// controls, invisible operators, Unicode tags, a byte-order mark), other
+// invisible fillers, stray variation selectors, and terminal control
+// characters (ESC and other C0/C1 codes). Callers strip a leading BOM first.
 func HasInvisibleUnicode(s string) bool {
 	rs := []rune(s)
-	isVS := func(r rune) bool { return r >= 0xFE00 && r <= 0xFE0F }
-	for i, r := range rs {
-		switch {
-		case r == '\t' || r == '\n':
-		case r == '\r' && i+1 < len(rs) && rs[i+1] == '\n':
-		case r < 0x20 || r == 0x7F || (r >= 0x80 && r <= 0x9F):
-			return true
-		case unicode.Is(unicode.Bidi_Control, r):
-			return true
-		case r == 0x200D && i > 0 && i+1 < len(rs) && isPictographic(rs[i-1]) && isPictographic(rs[i+1]):
-			// A zero-width joiner inside an emoji sequence is visible.
-		case isVS(r):
-			// Variation selectors only once, right after a visible symbol they
-			// modify; anywhere else they can carry hidden data. A digit, # or *
-			// takes U+FE0F only as part of a keycap (1️⃣).
-			switch {
-			case i == 0 || isVS(rs[i-1]):
-				return true
-			case strings.ContainsRune("#*0123456789", rs[i-1]):
-				if r != 0xFE0F || i+1 >= len(rs) || rs[i+1] != 0x20E3 {
-					return true
-				}
-			case !isPictographic(rs[i-1]) && !unicode.IsSymbol(rs[i-1]):
-				return true
-			}
-		case r >= 0x200B && r <= 0x200F,
-			r >= 0x2060 && r <= 0x206F,
-			r == 0x034F, r == 0x115F, r == 0x1160, r == 0x3164,
-			r == 0x00AD, r == 0x180E, r == 0xFFA0, r == 0x2028, r == 0x2029,
-			r >= 0xE0000 && r <= 0xE007F,
-			r >= 0xE0100 && r <= 0xE01EF,
-			r == 0xFEFF:
+	for i := range rs {
+		if HiddenAt(rs, i) {
 			return true
 		}
 	}
 	return false
+}
+
+// HiddenAt reports whether rs[i] is a character HasInvisibleUnicode flags,
+// in its context (a joiner or variation selector is visible only as part of
+// an emoji). render.Safe escapes exactly these.
+func HiddenAt(rs []rune, i int) bool {
+	r := rs[i]
+	switch {
+	case r == '\t' || r == '\n':
+		return false
+	case r == '\r':
+		return i+1 >= len(rs) || rs[i+1] != '\n'
+	case r < 0x20 || r == 0x7F || (r >= 0x80 && r <= 0x9F):
+		return true
+	case r == 0x200D:
+		// A zero-width joiner inside an emoji sequence is visible.
+		return !(i > 0 && i+1 < len(rs) && isPictographic(rs[i-1]) && isPictographic(rs[i+1]))
+	case r >= 0xFE00 && r <= 0xFE0F:
+		return !visibleSelector(rs, i)
+	case unicode.Is(unicode.Cf, r), unicode.Is(unicode.Bidi_Control, r):
+		// Format characters (soft hyphen, BOM, tags, invisible operators...).
+		return true
+	}
+	return r == 0x034F || r == 0x115F || r == 0x1160 || r == 0x3164 || r == 0xFFA0 ||
+		r == 0x2028 || r == 0x2029 || r == 0x180E ||
+		r == 0x17B4 || r == 0x17B5 || (r >= 0x180B && r <= 0x180F) ||
+		(r >= 0xFFF9 && r <= 0xFFFB) || (r >= 0x1BCA0 && r <= 0x1BCA3) || (r >= 0x1D173 && r <= 0x1D17A) ||
+		(r >= 0xE0000 && r <= 0xE007F) || (r >= 0xE0100 && r <= 0xE01EF) || r == 0xFEFF
+}
+
+// visibleSelector reports whether the variation selector rs[i] picks a
+// visible glyph: U+FE0E/U+FE0F once, right after an emoji base, or U+FE0F
+// in a keycap (#, * or 0-9, then U+20E3). Anywhere else (after ASCII such as
+// $ or =, after another selector, FE00..FE0D) it can carry hidden data.
+func visibleSelector(rs []rune, i int) bool {
+	r := rs[i]
+	if i == 0 || (r != 0xFE0E && r != 0xFE0F) {
+		return false
+	}
+	prev := rs[i-1]
+	if prev < 0x80 {
+		return r == 0xFE0F && strings.ContainsRune("#*0123456789", prev) && i+1 < len(rs) && rs[i+1] == 0x20E3
+	}
+	if prev >= 0xFE00 && prev <= 0xFE0F {
+		return false
+	}
+	return isPictographic(prev) || emojiVSBases[prev] || unicode.Is(unicode.So, prev) || unicode.Is(unicode.Sm, prev)
 }
 
 // isPictographic covers emoji (and the variation selector / skin tones) that
@@ -226,6 +244,13 @@ func HasInvisibleUnicode(s string) bool {
 // are not: a joiner between them hides text.
 func isPictographic(r rune) bool {
 	return (r >= 0x1F000 && r <= 0x1FAFF) || (r >= 0x2600 && r <= 0x27BF) || r == 0xFE0F || (r >= 0x2190 && r <= 0x21FF) || (r >= 0x2300 && r <= 0x23FF) || (r >= 0x2B00 && r <= 0x2BFF) || r == 0x00A9 || r == 0x00AE || r == 0x2122 || r == 0x203C || r == 0x2049
+}
+
+// emojiVSBases are Unicode emoji that take a variation selector but are not
+// in the So (other symbol) category, so the generic check misses them.
+var emojiVSBases = map[rune]bool{
+	0x00A9: true, 0x00AE: true, 0x203C: true, 0x2049: true, 0x2122: true, 0x2139: true,
+	0x24C2: true, 0x3030: true, 0x303D: true, 0x3297: true, 0x3299: true,
 }
 
 // updateURL picks the URL a self-update instruction points at, only when it
