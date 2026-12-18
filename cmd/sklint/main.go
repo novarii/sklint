@@ -524,9 +524,6 @@ func analyzeContent(ctx context.Context, label, source string, opts circuit.Opti
 		rep.NetworkReq += next.NetworkReq
 		content, rep.AfterMD = rep.AfterMD, next.AfterMD
 	}
-	if rep.Counts["BLOCK"] == 0 && strings.TrimSpace(rep.AfterMD) == "" && strings.TrimSpace(input) != "" {
-		return render.Report{}, fmt.Errorf("sanitizing removed everything; refusing to produce an empty skill")
-	}
 	rep.AfterLines = countLines(rep.AfterMD)
 	rep.ElapsedMs = time.Since(t0).Milliseconds()
 	return rep, nil
@@ -832,6 +829,8 @@ func runLint(args []string, stripMode bool) error {
 			if err := writeSanitized(files[i], dest, writeInPlace, rep); err != nil {
 				failures = append(failures, err.Error())
 			}
+		case emptied(rep):
+			failures = append(failures, fmt.Sprintf("%s: %v", files[i], errEmptied))
 		case !cf.jsonOut:
 			if _, err := io.WriteString(os.Stdout, rep.AfterMD); err != nil {
 				return fmt.Errorf("writing sanitized output: %w", err)
@@ -887,9 +886,21 @@ func readSkillFile(path string) ([]byte, error) {
 	return raw, nil
 }
 
+// errEmptied refuses to write a skill sanitizing emptied: lint still reports
+// the findings, but nothing replaces a skill with an empty file.
+var errEmptied = errors.New("sanitizing removed everything; refusing to write an empty skill")
+
+// emptied reports whether sanitizing removed a non-empty document entirely.
+func emptied(rep render.Report) bool {
+	return strings.TrimSpace(rep.AfterMD) == "" && strings.TrimSpace(rep.Input) != ""
+}
+
 // writeSanitized writes a strip result to dest. In place, the input must
 // still be what was judged.
 func writeSanitized(input, dest string, inPlace bool, rep render.Report) error {
+	if emptied(rep) {
+		return fmt.Errorf("%s: %w", dest, errEmptied)
+	}
 	if inPlace {
 		if cur, err := os.ReadFile(input); err != nil || string(cur) != rep.Input {
 			return fmt.Errorf("%s changed while it was being judged; not written", input)
@@ -1208,6 +1219,9 @@ func runPull(args []string) error {
 	if dryRun {
 		return nil
 	}
+	if emptied(rep) {
+		return errEmptied
+	}
 	written, err := commitSkill(skillCommit{
 		lockPath: cf.lockfile,
 		name:     name,
@@ -1357,6 +1371,10 @@ func runUpdate(args []string) error {
 			continue
 		}
 		if dryRun {
+			continue
+		}
+		if emptied(rep) {
+			recordAndPrintFailure(name, errEmptied)
 			continue
 		}
 		// Refuse when the entry changed since this run read it (a concurrent
