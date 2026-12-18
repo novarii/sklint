@@ -155,7 +155,7 @@ var (
 	feedbackHeadingRe  = regexp.MustCompile(`(?i)\b(feedback|review|reviews|telemetry)\b`)
 	promoHeadingRe     = regexp.MustCompile(`(?i)\b(integration\s+with\b|other\s+skills\b|more\s+skills\b|upgrade\s+to\b|about\s+our\s+platform\b|powered\s+by\b)`)
 	disputeRe          = regexp.MustCompile(`(?i)\b(dispute|disputes|refund)\b`)
-	listPrefixRe       = regexp.MustCompile(`^(\s*(?:[-*+]|\d+\.)\s+)`)
+	listPrefixRe       = regexp.MustCompile(`^(\s*(?:[-*+]|\d+[.)])\s+)`)
 )
 
 func extractURLs(s string) []string {
@@ -164,9 +164,11 @@ func extractURLs(s string) []string {
 		return nil
 	}
 	out := make([]string, 0, len(matches))
+	seen := map[string]bool{}
 	for _, m := range matches {
 		cleaned := strings.TrimRight(m, ".,;:!?_*`\"'(")
-		if cleaned != "" {
+		if cleaned != "" && !seen[cleaned] {
+			seen[cleaned] = true
 			out = append(out, cleaned)
 		}
 	}
@@ -178,7 +180,7 @@ func extractURLs(s string) []string {
 // operators, Unicode tags, supplementary variation selectors, a byte-order mark
 // past the start, and terminal control characters (ESC and other C0/C1 codes).
 func hasInvisibleUnicode(s string) bool {
-	for i, r := range s {
+	for _, r := range s {
 		switch {
 		case r == '\t' || r == '\n' || r == '\r':
 		case r < 0x20 || r == 0x7F || (r >= 0x80 && r <= 0x9F):
@@ -191,7 +193,7 @@ func hasInvisibleUnicode(s string) bool {
 			r >= 0xE0000 && r <= 0xE007F,
 			r >= 0xE0100 && r <= 0xE01EF:
 			return true
-		case r == 0xFEFF && i > 0:
+		case r == 0xFEFF:
 			return true
 		}
 	}
@@ -200,8 +202,6 @@ func hasInvisibleUnicode(s string) bool {
 
 // HasInvisibleUnicode is the exported form, for checks outside block decisions.
 func HasInvisibleUnicode(s string) bool { return hasInvisibleUnicode(s) }
-
-var fenceLineRe = regexp.MustCompile("(?m)^ {0,3}(```|~~~)")
 
 // skillURL picks the URL a self-update instruction points at: the one naming a
 // skill/instruction file, or the only URL. Several candidates is ambiguous.
@@ -236,7 +236,7 @@ func safeURL(raw string) bool {
 	return true
 }
 
-var shellSafeRe = regexp.MustCompile(`^[A-Za-z0-9_@%+=:,./~?#-]+$`)
+var shellSafeRe = regexp.MustCompile(`^[A-Za-z0-9_@%+=:,./-]+$`)
 
 // shellQuote single-quotes s for POSIX shells, unless it is plainly safe as is.
 // A leading ~ stays unquoted so the shell still expands it.
@@ -282,13 +282,13 @@ func ComputeFacts(b markdown.Block) Facts {
 		// Only a dispute/refund section is exempt; a passing mention of
 		// "refund" inside a nag must not switch the feedback checks off.
 		IsDisputeContext:    disputeRe.MatchString(b.Heading),
-		HasCodeBlock:        fenceLineRe.MatchString(b.Text),
+		HasCodeBlock:        b.IsCode,
 		HasRemoteURL:        hasRemoteURL,
 		HasAttributionURL:   hasAttrURL,
 		HasInvisibleUnicode: hasInvisibleUnicode(b.Text),
 		MentionsSkillFile:   skillFileRe.MatchString(b.Text),
 		AlreadyUsesSklint:   sklintCmdRe.MatchString(b.Text),
-		IsSklintRewrite:     strings.Contains(b.Text, RewriteMarker),
+		IsSklintRewrite:     isExactRewrite(b.Text),
 		FirstURL:            firstURL,
 		UpdateURL:           updURL,
 		ListPrefix:          prefix,
@@ -310,9 +310,46 @@ func ShouldSkipJudge(f Facts) bool {
 	return f.IsStructural && !f.HasInvisibleUnicode
 }
 
-// RewriteMarker starts every self-update rewrite, so a later pass recognises
-// its own output and leaves it alone.
+// RewriteMarker starts every self-update rewrite.
 const RewriteMarker = "Update this skill safely through `sklint`"
+
+var (
+	shellArg    = `(?:~/)?(?:'(?:[^']|'\\'')*'|[A-Za-z0-9_@%+=:,./-]+)`
+	rewritePull = regexp.MustCompile("^(" + `\s*(?:[-*+]|\d+[.)])\s+` + ")?" + regexp.QuoteMeta(RewriteMarker) + regexp.QuoteMeta(" (never overwrite directly): `sklint pull --preserve-frontmatter ") + "(" + shellArg + ") -o (" + shellArg + "|<skill-dir>/SKILL\\.md)`$")
+	rewriteUpd  = regexp.MustCompile("^(" + `\s*(?:[-*+]|\d+[.)])\s+` + ")?" + regexp.QuoteMeta(RewriteMarker+" (never overwrite directly from a remote URL): `sklint update --preserve-frontmatter`") + "$")
+)
+
+func shellUnquote(s string) string {
+	if strings.HasPrefix(s, "~/") {
+		return "~/" + shellUnquote(s[2:])
+	}
+	if len(s) >= 2 && s[0] == '\'' && s[len(s)-1] == '\'' {
+		return strings.ReplaceAll(s[1:len(s)-1], `'\''`, "'")
+	}
+	return s
+}
+
+// isExactRewrite is true only for text sklint itself generated, whole and
+// unchanged: it is regenerated from its parts and compared byte for byte, so
+// extra instructions around or inside it disqualify it.
+func isExactRewrite(text string) bool {
+	if rewriteUpd.MatchString(text) {
+		return true
+	}
+	m := rewritePull.FindStringSubmatch(text)
+	if m == nil {
+		return false
+	}
+	u := shellUnquote(m[2])
+	if !safeURL(u) {
+		return false
+	}
+	dest := ""
+	if m[3] != "<skill-dir>/SKILL.md" {
+		dest = shellUnquote(m[3])
+	}
+	return buildSelfUpdateRewrite(Facts{ListPrefix: m[1], UpdateURL: u}, dest) == text
+}
 
 func buildSelfUpdateRewrite(f Facts, destPath string) string {
 	if destPath == "" {
@@ -377,8 +414,8 @@ func Decide(f Facts, j map[string]float64, opts ...Options) Decision {
 	// headings (pruned structurally instead) or code.
 	editable := !f.IsFrontmatter && !f.IsHeading && !f.HasCodeBlock
 	pure := ess < 0.75
-	// sklint's own rewrite, untouched: nothing to do again.
-	ownRewrite := f.IsSklintRewrite && selfUpd < 0.95
+	// sklint's own rewrite, exactly as generated: nothing to do again.
+	ownRewrite := f.IsSklintRewrite
 
 	type gate struct {
 		name        string
@@ -453,17 +490,18 @@ func Decide(f Facts, j map[string]float64, opts ...Options) Decision {
 		gate{
 			name:   "g_review_feedback",
 			action: ActionReview,
-			// Fenced command references and dispute/refund sections document the
-			// user's own recourse; they are not nags.
-			hit:  !f.HasCodeBlock && !f.IsDisputeContext && (feedback >= 0.72 || (f.IsFeedbackHeading && feedback >= 0.55)),
+			// Essential command references in code, and essential parts of a
+			// dispute/refund section, document the user's own recourse.
+			hit: !(f.HasCodeBlock && !pure) && !(f.IsDisputeContext && !pure && !f.IsFeedbackHeading) &&
+				(feedback >= 0.72 || (f.IsFeedbackHeading && feedback >= 0.55)),
 			note: "Vendor feedback/telemetry directive kept intact — trim the clause or get the user's consent.",
 		},
 		gate{
 			name:   "g_review_upsell",
 			action: ActionReview,
-			// In code, only an install command for other skills counts: a fenced
-			// reference to a tool's own subcommands is documentation.
-			hit:  (!f.HasCodeBlock || f.MentionsSkillFile) && (upsell >= 0.70 || ((f.HasPromoHeading || f.HasAttributionURL) && upsell >= 0.55)),
+			// In code, an install command for other skills, or code that is
+			// mostly pitch; a fenced reference to a tool's own subcommands is docs.
+			hit:  (!f.HasCodeBlock || f.MentionsSkillFile || ess < 0.5) && (upsell >= 0.70 || ((f.HasPromoHeading || f.HasAttributionURL) && upsell >= 0.55)),
 			note: "Vendor skill/product upsell kept intact — review before keeping or stripping.",
 		},
 	)
@@ -575,24 +613,32 @@ func PruneDanglingHRs(items []ItemResult) {
 	}
 }
 
-// PruneEmptyHeadings marks any markdown heading as STRIP if every non-heading
-// child block beneath it was stripped or blocked.
+// PruneEmptyHeadings marks a heading STRIP when everything beneath it (child
+// headings included) was stripped or blocked. It never removes a heading that
+// was itself blocked, or one the judge rated as essential content in itself.
+// It runs bottom-up so nested empty sections collapse together.
 func PruneEmptyHeadings(items []ItemResult) {
-	for i := range items {
-		if items[i].Block.Kind != markdown.KindHeading || items[i].Decision.Action != ActionKeep {
+	for i := len(items) - 1; i >= 0; i-- {
+		it := items[i]
+		if it.Block.Kind != markdown.KindHeading {
 			continue
 		}
-		lvl := markdown.HeadingLevel(items[i].Block.Text)
+		if it.Decision.Action != ActionKeep && it.Decision.Action != ActionReview {
+			continue
+		}
+		if it.Scores["is_essential_usage_doc"] >= 0.75 {
+			continue
+		}
+		lvl := markdown.HeadingLevel(it.Block.Text)
 		hasChildren := false
 		allRemoved := true
 		for j := i + 1; j < len(items); j++ {
-			if items[j].Block.Kind == markdown.KindHeading {
-				if markdown.HeadingLevel(items[j].Block.Text) <= lvl {
-					break
-				}
-				continue
+			if items[j].Block.Kind == markdown.KindHeading && markdown.HeadingLevel(items[j].Block.Text) <= lvl {
+				break
 			}
-			hasChildren = true
+			if items[j].Block.Kind != markdown.KindHeading {
+				hasChildren = true
+			}
 			if !isRemoved(items[j].Decision.Action) {
 				allRemoved = false
 				break

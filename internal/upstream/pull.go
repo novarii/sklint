@@ -2,6 +2,7 @@ package upstream
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -67,8 +68,10 @@ func Fetch(ctx context.Context, client *http.Client, rawURL, etag, lastMod strin
 		if len(via) >= 10 {
 			return errors.New("too many redirects")
 		}
-		if via[0].URL.Scheme == "https" && req.URL.Scheme != "https" {
-			return fmt.Errorf("refusing redirect from https to %s", req.URL.Redacted())
+		for _, v := range via {
+			if v.URL.Scheme == "https" && req.URL.Scheme != "https" {
+				return fmt.Errorf("refusing redirect from https to %s", req.URL.Redacted())
+			}
 		}
 		return nil
 	}
@@ -76,7 +79,7 @@ func Fetch(ctx context.Context, client *http.Client, rawURL, etag, lastMod strin
 	var lastErr error
 	for attempt := 0; attempt <= maxRetries; attempt++ {
 		if attempt > 0 {
-			t := time.NewTimer(time.Duration(300<<(attempt-1)) * time.Millisecond)
+			t := time.NewTimer(time.Duration(300<<min(attempt-1, 5)) * time.Millisecond)
 			select {
 			case <-ctx.Done():
 				t.Stop()
@@ -205,26 +208,42 @@ func WriteAtomic(path string, data []byte) error {
 }
 
 // LockLockfile takes an exclusive, cross-process lock on the lockfile for a
-// read-modify-write and returns its release. A lock older than a minute is
-// treated as left behind by a crashed run.
+// short read-modify-write and returns its release. The lock file names its
+// owner (pid and a random token); it is only broken when that process is
+// gone, and released only by its owner.
 func LockLockfile(path string) (func(), error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return nil, err
 	}
 	lock := path + ".lock"
+	var tok [8]byte
+	_, _ = rand.Read(tok[:])
+	me := fmt.Sprintf("%d %s", os.Getpid(), hex.EncodeToString(tok[:]))
 	deadline := time.Now().Add(30 * time.Second)
 	for {
 		f, err := os.OpenFile(lock, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
 		if err == nil {
+			_, werr := f.WriteString(me)
 			f.Close()
-			return func() { os.Remove(lock) }, nil
+			if werr != nil {
+				os.Remove(lock)
+				return nil, werr
+			}
+			return func() {
+				if b, err := os.ReadFile(lock); err == nil && string(b) == me {
+					os.Remove(lock)
+				}
+			}, nil
 		}
 		if !os.IsExist(err) {
 			return nil, err
 		}
-		if fi, serr := os.Stat(lock); serr == nil && time.Since(fi.ModTime()) > time.Minute {
-			os.Remove(lock)
-			continue
+		if b, rerr := os.ReadFile(lock); rerr == nil {
+			var pid int
+			if _, serr := fmt.Sscanf(string(b), "%d", &pid); serr == nil && pid > 0 && !processAlive(pid) {
+				os.Remove(lock) // its owner is gone
+				continue
+			}
 		}
 		if time.Now().After(deadline) {
 			return nil, fmt.Errorf("lockfile %s is locked by another sklint run (remove %s if none is running)", path, lock)

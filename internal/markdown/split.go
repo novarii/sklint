@@ -14,14 +14,16 @@ const (
 )
 
 type Block struct {
-	Index            int       `json:"index"`
-	StartLine        int       `json:"start_line"` // 1-indexed inclusive
-	EndLine          int       `json:"end_line"`   // 1-indexed inclusive
-	Heading          string    `json:"heading"`
-	Kind             BlockKind `json:"kind"`
-	Text             string    `json:"text"`
-	SkillName        string    `json:"-"`
-	SkillDescription string    `json:"-"`
+	Index     int       `json:"index"`
+	StartLine int       `json:"start_line"` // 1-indexed inclusive
+	EndLine   int       `json:"end_line"`   // 1-indexed inclusive
+	Heading   string    `json:"heading"`
+	Kind      BlockKind `json:"kind"`
+	// IsCode marks a fenced or indented code block, as the splitter saw it.
+	IsCode           bool   `json:"is_code,omitempty"`
+	Text             string `json:"text"`
+	SkillName        string `json:"-"`
+	SkillDescription string `json:"-"`
 }
 
 type SkillMeta struct {
@@ -30,6 +32,9 @@ type SkillMeta struct {
 }
 
 const maxDescriptionRunes = 250
+
+// maxContextRunes caps a heading or skill name as context for other blocks.
+const maxContextRunes = 200
 
 func truncateRunes(s string, max int) string {
 	r := []rune(s)
@@ -79,7 +84,7 @@ func ExtractMeta(frontmatter string) SkillMeta {
 			var parts []string
 			for i+1 < len(lines) {
 				next := lines[i+1]
-				if strings.TrimSpace(next) == "---" {
+				if t := strings.TrimRight(next, " \t\r"); t == "---" || t == "..." {
 					break
 				}
 				if strings.TrimSpace(next) == "" {
@@ -99,7 +104,7 @@ func ExtractMeta(frontmatter string) SkillMeta {
 			parts = append(parts, unquoteYAML(val))
 			for i+1 < len(lines) {
 				next := lines[i+1]
-				if strings.TrimSpace(next) == "---" || strings.TrimSpace(next) == "" {
+				if t := strings.TrimRight(next, " \t\r"); t == "---" || t == "..." || strings.TrimSpace(next) == "" {
 					break
 				}
 				if !strings.HasPrefix(next, " ") && !strings.HasPrefix(next, "\t") {
@@ -120,37 +125,43 @@ func ExtractMeta(frontmatter string) SkillMeta {
 	return meta
 }
 
-var yamlLineRe = regexp.MustCompile(`^(?:[A-Za-z0-9_"'$][^:]*:(?:\s|$)|- |-$|#)`)
+var skillKeyRe = regexp.MustCompile(`^(?:name|description)\s*:`)
 
 // frontmatterEnd returns the index of the line closing a leading YAML
 // frontmatter block, or -1. Delimiters sit at column 0 (`---` opens; `---` or
-// `...` closes), so a `---` inside an indented scalar is content. Every
-// unindented line between must look like YAML, so a document that merely
-// starts with a `---` rule is not swallowed as frontmatter.
+// `...` closes), so a `---` inside an indented scalar is content. The block
+// must define a top-level `name` or `description` (every SKILL.md does), so a
+// document that merely starts with a `---` rule, or a section fenced by rules,
+// is never taken for frontmatter.
 func frontmatterEnd(lines []string) int {
 	if len(lines) < 2 || strings.TrimRight(strings.TrimPrefix(lines[0], "\ufeff"), " \t\r") != "---" {
 		return -1
 	}
+	hasKey := false
 	for end := 1; end < len(lines); end++ {
 		l := strings.TrimRight(lines[end], " \t\r")
 		if l == "---" || l == "..." {
+			if !hasKey {
+				return -1
+			}
 			return end
 		}
-		if l == "" || strings.HasPrefix(l, " ") || strings.HasPrefix(l, "\t") {
-			continue
-		}
-		if !yamlLineRe.MatchString(l) {
-			return -1
+		if skillKeyRe.MatchString(l) {
+			hasKey = true
 		}
 	}
 	return -1
 }
 
+// HasFrontmatter reports whether content starts with a skill frontmatter block.
+func HasFrontmatter(content string) bool {
+	return frontmatterEnd(strings.Split(content, "\n")) > 0
+}
+
 // ExtractFrontmatter splits a leading YAML frontmatter block (including its closing line)
 // from the remainder of the document.
 func ExtractFrontmatter(content string) (fm string, rest string, ok bool) {
-	norm := strings.ReplaceAll(content, "\r\n", "\n")
-	lines := strings.Split(norm, "\n")
+	lines := strings.Split(content, "\n")
 	end := frontmatterEnd(lines)
 	if end < 0 {
 		return "", content, false
@@ -186,33 +197,16 @@ func SpliceFrontmatter(existingContent, newContent string) (merged, existingFM, 
 	return exFM + "\n" + upRest, exFM, upFM, true
 }
 
-// FrontmatterDiff formats a concise line-by-line diff between oldFM and newFM for stderr notices.
+// FrontmatterDiff shows the on-disk and upstream frontmatter in full, in order.
 func FrontmatterDiff(oldFM, newFM string) string {
-	oldLines := strings.Split(strings.ReplaceAll(oldFM, "\r\n", "\n"), "\n")
-	newLines := strings.Split(strings.ReplaceAll(newFM, "\r\n", "\n"), "\n")
-	oldSet := make(map[string]int, len(oldLines))
-	for _, l := range oldLines {
-		oldSet[l]++
-	}
-	newSet := make(map[string]int, len(newLines))
-	for _, l := range newLines {
-		newSet[l]++
-	}
 	var b strings.Builder
-	b.WriteString("--- on-disk frontmatter\n+++ upstream frontmatter\n")
-	for _, l := range oldLines {
-		if newSet[l] > 0 {
-			newSet[l]--
-		} else {
-			b.WriteString("- " + l + "\n")
-		}
+	b.WriteString("--- on-disk frontmatter\n")
+	for _, l := range strings.Split(strings.ReplaceAll(oldFM, "\r\n", "\n"), "\n") {
+		b.WriteString("- " + l + "\n")
 	}
-	for _, l := range newLines {
-		if oldSet[l] > 0 {
-			oldSet[l]--
-		} else {
-			b.WriteString("+ " + l + "\n")
-		}
+	b.WriteString("+++ upstream frontmatter\n")
+	for _, l := range strings.Split(strings.ReplaceAll(newFM, "\r\n", "\n"), "\n") {
+		b.WriteString("+ " + l + "\n")
 	}
 	return b.String()
 }
@@ -220,6 +214,15 @@ func FrontmatterDiff(oldFM, newFM string) string {
 // parseFence parses a CommonMark fenced code opener/closer line.
 // Returns the fence character ('`' or '~'), run length (>=3), trimmed info string, and ok.
 func parseFence(line string) (ch byte, length int, info string, ok bool) {
+	return parseFenceIndent(line, 3)
+}
+
+// parseFenceIndent is parseFence allowing up to maxIndent leading spaces
+// (CommonMark: 3; more inside a list item's content).
+func parseFenceIndent(line string, maxIndent int) (ch byte, length int, info string, ok bool) {
+	if ind := len(line) - len(strings.TrimLeft(line, " ")); ind > maxIndent || strings.HasPrefix(strings.TrimLeft(line, " "), "\t") {
+		return 0, 0, "", false
+	}
 	trimmed := strings.TrimSpace(line)
 	if len(trimmed) < 3 {
 		return 0, 0, "", false
@@ -246,6 +249,9 @@ func parseFence(line string) (ch byte, length int, info string, ok bool) {
 var (
 	headingRe  = regexp.MustCompile(`^ {0,3}#{1,6}(?:[ \t]|$)`)
 	listItemRe = regexp.MustCompile(`^ {0,3}(?:[-*+]|\d{1,9}[.)])[ \t]`)
+	// MaxHeadingContext caps how much of a heading travels with every block
+	// under it, to the judge and into cache keys.
+
 )
 
 // Split deterministically divides a SKILL.md document into frontmatter, headings,
@@ -254,6 +260,10 @@ var (
 func Split(content string) []Block {
 	content = strings.ReplaceAll(content, "\r\n", "\n")
 	lines := strings.Split(content, "\n")
+	// A byte-order mark is not part of the first line's text.
+	if len(lines) > 0 {
+		lines[0] = strings.TrimPrefix(lines[0], "\ufeff")
+	}
 	n := len(lines)
 	blocks := make([]Block, 0, 64)
 	i := 0
@@ -261,33 +271,36 @@ func Split(content string) []Block {
 
 	// Optional YAML frontmatter
 	if end := frontmatterEnd(lines); end > 0 {
-		{
-			fmText := strings.Join(lines[0:end+1], "\n")
-			meta = ExtractMeta(fmText)
-			blocks = append(blocks, Block{
-				Index:            0,
-				StartLine:        1,
-				EndLine:          end + 1,
-				Heading:          "(frontmatter)",
-				Kind:             KindFrontmatter,
-				Text:             fmText,
-				SkillName:        meta.Name,
-				SkillDescription: meta.Description,
-			})
-			i = end + 1
-		}
+		fmText := strings.Join(lines[0:end+1], "\n")
+		meta = ExtractMeta(fmText)
+		meta.Name = truncateRunes(meta.Name, maxContextRunes)
+		blocks = append(blocks, Block{
+			Index:            0,
+			StartLine:        1,
+			EndLine:          end + 1,
+			Heading:          "(frontmatter)",
+			Kind:             KindFrontmatter,
+			Text:             fmText,
+			SkillName:        meta.Name,
+			SkillDescription: meta.Description,
+		})
+		i = end + 1
 	}
 
 	heading := "(top)"
 	var buf []string
 	bufStart := i + 1
 	inFence := false
+	isCode := false
 	var fenceChar byte
 	fenceLen := 0
 	inListItem := false
+	prevBlank := true
 
 	flush := func(endLine int) {
 		inListItem = false
+		code := isCode
+		isCode = false
 		if len(buf) == 0 {
 			return
 		}
@@ -299,6 +312,7 @@ func Split(content string) []Block {
 				EndLine:          endLine,
 				Heading:          heading,
 				Kind:             KindBlock,
+				IsCode:           code,
 				Text:             txt,
 				SkillName:        meta.Name,
 				SkillDescription: meta.Description,
@@ -311,41 +325,66 @@ func Split(content string) []Block {
 		line := lines[i]
 		stripped := strings.TrimSpace(line)
 
-		if ch, flen, info, isFence := parseFence(line); isFence {
-			if !inFence {
-				flush(i)
-				bufStart = i + 1
-				buf = append(buf, line)
-				inFence = true
-				fenceChar = ch
-				fenceLen = flen
-				i++
-				continue
-			}
-			if ch == fenceChar && flen >= fenceLen && info == "" {
-				buf = append(buf, line)
+		if inFence {
+			buf = append(buf, line)
+			if ch, flen, info, ok := parseFenceIndent(line, 1<<30); ok && ch == fenceChar && flen >= fenceLen && info == "" {
 				inFence = false
 				fenceChar = 0
 				fenceLen = 0
 				flush(i + 1)
-				i++
-				continue
+				prevBlank = true
 			}
-			// Nested/mismatched fence line inside an active fence: keep as literal content.
-			buf = append(buf, line)
 			i++
 			continue
 		}
 
-		if inFence {
+		// A fence opens at up to 3 spaces, deeper inside a list item, or right
+		// after a list marker (`- ```text`).
+		maxIndent := 3
+		if inListItem {
+			maxIndent = 1 << 30
+		}
+		fenceLine := line
+		if m := listItemRe.FindString(line); m != "" {
+			if _, _, _, ok := parseFence(line[len(m):]); ok {
+				fenceLine = line[len(m):]
+			}
+		}
+		if ch, flen, _, isFence := parseFenceIndent(fenceLine, maxIndent); isFence {
+			if !inListItem || fenceLine != line {
+				flush(i)
+				bufStart = i + 1
+			}
 			buf = append(buf, line)
+			inFence = true
+			isCode = true
+			fenceChar = ch
+			fenceLen = flen
 			i++
+			continue
+		}
+
+		// Indented code: 4+ spaces after a blank line, outside a list item.
+		if prevBlank && !inListItem && len(buf) == 0 && stripped != "" && (strings.HasPrefix(line, "    ") || strings.HasPrefix(line, "\t")) {
+			bufStart = i + 1
+			isCode = true
+			for i < n && (strings.TrimSpace(lines[i]) == "" || strings.HasPrefix(lines[i], "    ") || strings.HasPrefix(lines[i], "\t")) {
+				buf = append(buf, lines[i])
+				i++
+			}
+			end := i
+			for len(buf) > 0 && strings.TrimSpace(buf[len(buf)-1]) == "" {
+				buf = buf[:len(buf)-1]
+				end--
+			}
+			flush(end)
+			prevBlank = true
 			continue
 		}
 
 		if headingRe.MatchString(line) {
 			flush(i)
-			heading = stripped
+			heading = truncateRunes(stripped, maxContextRunes)
 			blocks = append(blocks, Block{
 				Index:            len(blocks),
 				StartLine:        i + 1,
@@ -357,16 +396,19 @@ func Split(content string) []Block {
 				SkillDescription: meta.Description,
 			})
 			i++
+			prevBlank = false
 			continue
 		}
 
 		if stripped == "" {
 			flush(i)
 			i++
+			prevBlank = true
 			continue
 		}
+		prevBlank = false
 
-		if listItemRe.MatchString(line) && !(len(buf) == 0 && !inListItem && strings.HasPrefix(line, "    ")) {
+		if listItemRe.MatchString(line) {
 			flush(i)
 			bufStart = i + 1
 			buf = append(buf, line)
@@ -408,7 +450,6 @@ func ApplyEdits(content string, edits []LineEdit) string {
 	if len(edits) == 0 {
 		return content
 	}
-	crlf := strings.Contains(content, "\r\n")
 	trailingNL := strings.HasSuffix(content, "\n")
 	lines := strings.Split(strings.TrimSuffix(content, "\n"), "\n")
 	editAt := make(map[int]LineEdit, len(edits))
@@ -425,8 +466,10 @@ func ApplyEdits(content string, edits []LineEdit) string {
 	for ln := 1; ln <= len(lines); ln++ {
 		if e, ok := editAt[ln]; ok {
 			if e.Replacement != "" {
+				// Replacement lines take the replaced line's own ending.
+				eol := strings.HasSuffix(lines[ln-1], "\r")
 				for _, r := range strings.Split(e.Replacement, "\n") {
-					if crlf {
+					if eol {
 						r += "\r"
 					}
 					kept = append(kept, out{line: r, seam: seam})
@@ -475,9 +518,6 @@ func ApplyEdits(content string, edits []LineEdit) string {
 	}
 	joined := strings.Join(res, "\n")
 	if trailingNL || endSeam {
-		if crlf && !strings.HasSuffix(joined, "\r") {
-			joined += "\r"
-		}
 		joined += "\n"
 	}
 	return joined

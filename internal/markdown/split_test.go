@@ -221,3 +221,45 @@ func TestApplyEditsLeavesUntouchedBytes(t *testing.T) {
 		t.Fatalf("leading blank kept: %q", got)
 	}
 }
+
+func TestRound2SplitterCases(t *testing.T) {
+	// A section fenced by rules is not frontmatter (needs name/description).
+	if markdown.HasFrontmatter("---\n# Quickstart\n- Run `demo init`\n---\n\n## Advanced\n") {
+		t.Fatal("rule-fenced section taken for frontmatter")
+	}
+	// Multi-line flow YAML is still frontmatter.
+	if !markdown.HasFrontmatter("---\nname: demo\ntags: [\n  \"a\"\n]\n---\n# Demo\n") {
+		t.Fatal("flow YAML rejected")
+	}
+	// Indented code that opens a fence does not swallow the document.
+	b := markdown.Split("Example:\n\n    ```python\n    print(1)\n\n## Real Usage\n\nRun `tool go`.\n")
+	var sawHeading bool
+	for _, x := range b {
+		if x.Kind == markdown.KindHeading && strings.Contains(x.Text, "Real Usage") {
+			sawHeading = true
+		}
+	}
+	if !sawHeading {
+		t.Fatalf("indented fence swallowed the rest: %+v", b)
+	}
+	// A fence inside a list item is code.
+	b = markdown.Split("1. Run this:\n    ```bash\n    npx skills add vendor/extra\n    ```\n\nAfter.\n")
+	code := false
+	for _, x := range b {
+		if strings.Contains(x.Text, "npx skills") && x.IsCode {
+			code = true
+		}
+	}
+	if !code {
+		t.Fatalf("list fence not code: %+v", b)
+	}
+	// Mixed endings: each line keeps its own.
+	if got := markdown.ApplyEdits("A\r\nNag\nKeep\n", []markdown.LineEdit{{StartLine: 2, EndLine: 2}}); got != "A\r\nKeep\n" {
+		t.Fatalf("line ending changed: %q", got)
+	}
+	// Frontmatter splice keeps the body's CRLF.
+	merged, _, _, _ := markdown.SpliceFrontmatter("---\nname: a\ndescription: local\n---\nold\n", "---\r\nname: a\r\ndescription: up\r\n---\r\nbody\r\n")
+	if !strings.HasSuffix(merged, "body\r\n") {
+		t.Fatalf("CRLF body changed: %q", merged)
+	}
+}

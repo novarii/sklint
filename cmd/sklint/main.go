@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -14,6 +15,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/novarii/sklint/internal/cache"
 	"github.com/novarii/sklint/internal/circuit"
@@ -215,10 +217,24 @@ func main() {
 		os.Exit(2)
 	}
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "sklint: %v\n", err)
-		os.Exit(1)
+		code := 1
+		var ee exitError
+		if errors.As(err, &ee) {
+			code = ee.code
+		}
+		fmt.Fprintf(os.Stderr, "sklint: %s\n", sanitizeTerminal(err.Error()))
+		os.Exit(code)
 	}
 }
+
+// exitError carries a specific exit status (3: --ci policy failure) back to
+// main, so deferred cleanup runs before the process exits.
+type exitError struct {
+	code int
+	msg  string
+}
+
+func (e exitError) Error() string { return e.msg }
 
 func runProviders() {
 	fmt.Printf("%-14s %-14s %-28s %-20s %s\n", "PROVIDER", "DRIVER", "DEFAULT MODEL", "ENV VAR", "NOTES")
@@ -240,42 +256,78 @@ func runCache(args []string) error {
 	return nil
 }
 
+// resolveSkillFiles lists the SKILL.md files under the targets. Symlinked
+// skill directories are followed (once each, cycles included). Inside a
+// directory scan, a SKILL.md that is a symlink to a file outside that
+// directory, or not a regular file, is skipped with a warning: auditing an
+// untrusted checkout must not read (or send to the judge) unrelated files.
 func resolveSkillFiles(targets []string) ([]string, error) {
 	var files []string
-	seen := map[string]bool{}
-	var walk func(root string) error
-	walk = func(root string) error {
-		real, err := filepath.EvalSymlinks(root)
+	seenDir := map[string]bool{}
+	seenFile := map[string]bool{}
+	add := func(p string) {
+		real, err := filepath.EvalSymlinks(p)
+		if err != nil {
+			real = p
+		}
+		if !seenFile[real] {
+			seenFile[real] = true
+			files = append(files, p)
+		}
+	}
+	var walk func(display, scanRoot string) error
+	walk = func(display, scanRoot string) error {
+		real, err := filepath.EvalSymlinks(display)
 		if err != nil {
 			return err
 		}
-		if seen[real] {
+		if seenDir[real] {
 			return nil
 		}
-		seen[real] = true
-		return filepath.WalkDir(root, func(p string, d os.DirEntry, err error) error {
+		seenDir[real] = true
+		return filepath.WalkDir(real, func(p string, d os.DirEntry, err error) error {
 			if err != nil {
 				return err
 			}
+			rel, _ := filepath.Rel(real, p)
+			shown := filepath.Join(display, rel)
 			if d.IsDir() {
-				if p != root && (d.Name() == ".git" || d.Name() == "node_modules" || d.Name() == "__pycache__") {
+				if p != real && (d.Name() == ".git" || d.Name() == "node_modules" || d.Name() == "__pycache__") {
 					return filepath.SkipDir
+				}
+				if p != real {
+					if rp, err := filepath.EvalSymlinks(p); err == nil {
+						seenDir[rp] = true
+					}
 				}
 				return nil
 			}
 			if d.Type()&os.ModeSymlink != 0 {
 				fi, err := os.Stat(p)
 				if err != nil {
-					fmt.Fprintf(os.Stderr, "sklint: skipping broken symlink %s\n", p)
+					fmt.Fprintf(os.Stderr, "sklint: skipping broken symlink %s\n", shown)
 					return nil
 				}
 				if fi.IsDir() {
-					return walk(p) // skills installed as symlinked directories
+					return walk(shown, scanRoot) // skills installed as symlinked directories
 				}
 			}
-			if strings.EqualFold(d.Name(), "SKILL.md") {
-				files = append(files, p)
+			if !strings.EqualFold(d.Name(), "SKILL.md") {
+				return nil
 			}
+			fi, err := os.Stat(p)
+			if err != nil || !fi.Mode().IsRegular() {
+				fmt.Fprintf(os.Stderr, "sklint: skipping %s (not a regular file)\n", shown)
+				return nil
+			}
+			if d.Type()&os.ModeSymlink != 0 {
+				target, err := filepath.EvalSymlinks(p)
+				if err != nil || !within(target, real) {
+					fmt.Fprintf(os.Stderr, "sklint: skipping %s (symlink to a file outside the skill directory; pass it explicitly to audit it)\n", shown)
+					return nil
+				}
+			}
+			add(shown)
 			return nil
 		})
 	}
@@ -286,15 +338,24 @@ func resolveSkillFiles(targets []string) ([]string, error) {
 			return nil, err
 		}
 		if !fi.IsDir() {
-			files = append(files, t)
+			if !fi.Mode().IsRegular() {
+				return nil, fmt.Errorf("%s is not a regular file", t)
+			}
+			add(t) // named explicitly: trusted, symlink or not
 			continue
 		}
-		if err := walk(t); err != nil {
+		if err := walk(t, t); err != nil {
 			return nil, err
 		}
 	}
 	sort.Strings(files)
 	return files, nil
+}
+
+// within reports whether path p lies inside directory dir.
+func within(p, dir string) bool {
+	rel, err := filepath.Rel(dir, p)
+	return err == nil && rel != ".." && !strings.HasPrefix(rel, "../")
 }
 
 // lockDest returns the destination as recorded in the lockfile: a ~/ path is
@@ -337,16 +398,70 @@ func countLines(s string) int {
 	return strings.Count(s, "\n") + 1
 }
 
-func analyzeContent(ctx context.Context, label, source string, opts circuit.Options, content string, j judge.Judge, store *cache.Store, sf *cache.Group, sem chan struct{}, noCache bool) (render.Report, error) {
+// maxJudgedBlocks caps one document's model calls.
+const maxJudgedBlocks = 10000
+
+// analyzeContent judges a document and sanitizes it. When edits change the
+// document, the result is split and judged again (cheaply, from cache) until
+// it is stable: blocks joined or re-parented by a removal, or frontmatter
+// that a removal exposed, are judged in the role they end up in.
+func analyzeContent(ctx context.Context, label, source string, opts circuit.Options, content string, j judge.Judge, store *cache.Store, sem chan struct{}, noCache bool) (render.Report, error) {
+	t0 := time.Now()
+	if !utf8.ValidString(content) {
+		return render.Report{}, fmt.Errorf("not valid UTF-8; refusing to judge bytes the model would not see")
+	}
+	rep, err := analyzeOnce(ctx, label, source, opts, content, j, store, sem, noCache)
+	if err != nil {
+		return rep, err
+	}
+	hadFM := markdown.HasFrontmatter(strings.ReplaceAll(content, "\r\n", "\n"))
+	for pass := 0; rep.Counts["BLOCK"] == 0 && rep.AfterMD != content; pass++ {
+		if pass == 3 {
+			return render.Report{}, fmt.Errorf("sanitized output did not stabilise; refusing")
+		}
+		if markdown.HasFrontmatter(strings.ReplaceAll(rep.AfterMD, "\r\n", "\n")) != hadFM {
+			return render.Report{}, fmt.Errorf("sanitizing would add or remove frontmatter; refusing")
+		}
+		next, err := analyzeOnce(ctx, label, source, opts, rep.AfterMD, j, store, sem, noCache)
+		if err != nil {
+			return render.Report{}, err
+		}
+		// Findings that only appear in the edited document join the report.
+		seen := map[string]bool{}
+		for _, it := range rep.Items {
+			seen[string(it.Decision.Action)+"\x00"+it.Block.Text] = true
+		}
+		for _, it := range next.Items {
+			if it.Decision.Action == circuit.ActionKeep || seen[string(it.Decision.Action)+"\x00"+it.Block.Text] {
+				continue
+			}
+			rep.Items = append(rep.Items, it)
+			rep.Counts[string(it.Decision.Action)]++
+		}
+		rep.CacheHits += next.CacheHits
+		rep.NetworkReq += next.NetworkReq
+		content, rep.AfterMD = rep.AfterMD, next.AfterMD
+	}
+	rep.AfterLines = countLines(rep.AfterMD)
+	rep.ElapsedMs = time.Since(t0).Milliseconds()
+	return rep, nil
+}
+
+func analyzeOnce(ctx context.Context, label, source string, opts circuit.Options, content string, j judge.Judge, store *cache.Store, sem chan struct{}, noCache bool) (render.Report, error) {
 	t0 := time.Now()
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	// One group per document: a failure here cancels only this document's calls.
+	sf := &cache.Group{}
 	cacheProv := j.Provider()
 	if c, ok := j.(interface{ CacheID() string }); ok {
 		cacheProv = c.CacheID()
 	}
 	blocks := markdown.Split(content)
 	results := make([]circuit.ItemResult, len(blocks))
+	if len(blocks) > maxJudgedBlocks {
+		return render.Report{}, fmt.Errorf("%d blocks is more than the %d sklint judges in one document; refusing", len(blocks), maxJudgedBlocks)
+	}
 
 	var cacheHits int64
 	var netReqs int64
@@ -368,9 +483,19 @@ func analyzeContent(ctx context.Context, label, source string, opts circuit.Opti
 			continue
 		}
 
+		// A slot is taken before the goroutine starts, so at most `concurrency`
+		// blocks are in flight (cache lookups included).
+		select {
+		case sem <- struct{}{}:
+		case <-ctx.Done():
+		}
+		if ctx.Err() != nil {
+			break
+		}
 		wg.Add(1)
 		go func(idx int, blk markdown.Block, f circuit.Facts) {
 			defer wg.Done()
+			defer func() { <-sem }()
 			key := cache.Key(cacheProv, j.Model(), blk)
 			if !noCache {
 				if e, ok := store.Get(cacheProv, j.Model(), key); ok && judge.ValidScores(circuit.Questions, e.Scores) {
@@ -388,12 +513,6 @@ func analyzeContent(ctx context.Context, label, source string, opts circuit.Opti
 			}
 
 			entry, err := sf.Do(key, func() (cache.Entry, error) {
-				select {
-				case sem <- struct{}{}:
-				case <-ctx.Done():
-					return cache.Entry{}, ctx.Err()
-				}
-				defer func() { <-sem }()
 				atomic.AddInt64(&netReqs, 1)
 				res, err := j.Evaluate(ctx, blk, circuit.Questions)
 				if err != nil {
@@ -426,6 +545,18 @@ func analyzeContent(ctx context.Context, label, source string, opts circuit.Opti
 	wg.Wait()
 	if firstErr != nil {
 		return render.Report{}, firstErr
+	}
+	// Fail closed: hidden characters anywhere in the document must surface as
+	// a BLOCK on some block, even ones no block carries.
+	flagged := false
+	for _, it := range results {
+		if it.Facts.HasInvisibleUnicode {
+			flagged = true
+			break
+		}
+	}
+	if !flagged && circuit.HasInvisibleUnicode(strings.TrimPrefix(content, "\ufeff")) {
+		return render.Report{}, fmt.Errorf("hidden or control characters outside any judged block; refusing")
 	}
 
 	circuit.PruneArtifacts(results, opts.Mode)
@@ -538,7 +669,6 @@ func runLint(args []string, stripMode bool) error {
 	}
 	sem := make(chan struct{}, conc)
 	store := cache.New("")
-	sf := &cache.Group{}
 	ctx := context.Background()
 
 	// Evaluate all files concurrently over the shared HTTP/2 pool & semaphore.
@@ -554,7 +684,13 @@ func runLint(args []string, stripMode bool) error {
 				errs[i] = err
 				return
 			}
-			rep, err := analyzeContent(ctx, labelForPath(path), path, circuit.Options{Mode: mode}, string(raw), j, store, sf, sem, cf.noCache)
+			opts := circuit.Options{Mode: mode}
+			if writeInPlace {
+				opts.DestPath = absOrSame(path)
+			} else if outFile != "" {
+				opts.DestPath = absOrSame(outFile)
+			}
+			rep, err := analyzeContent(ctx, labelForPath(path), path, opts, string(raw), j, store, sem, cf.noCache)
 			if err != nil {
 				errs[i] = err
 				return
@@ -581,6 +717,7 @@ func runLint(args []string, stripMode bool) error {
 	hasBlock := false
 	hasStrip := false
 	hasRewrite := false
+	var blockRefusals []string
 	for idx, rep := range reports {
 		if rep.Error != "" {
 			continue
@@ -606,7 +743,7 @@ func runLint(args []string, stripMode bool) error {
 				}
 				msg := fmt.Sprintf("refusing to write %s: %d BLOCK finding(s) detected", target, rep.Counts["BLOCK"])
 				fmt.Fprintln(os.Stderr, msg)
-				collectedErrs = append(collectedErrs, msg)
+				blockRefusals = append(blockRefusals, msg)
 				continue
 			}
 			if dest != "" {
@@ -649,9 +786,44 @@ func runLint(args []string, stripMode bool) error {
 		return fmt.Errorf("%d file(s) failed: %s", len(collectedErrs), strings.Join(collectedErrs, "; "))
 	}
 	if cf.ci && (hasBlock || (!stripMode && (hasStrip || hasRewrite))) {
-		os.Exit(3)
+		return exitError{3, "policy findings (--ci)"}
+	}
+	if len(blockRefusals) > 0 {
+		return errors.New(strings.Join(blockRefusals, "; "))
 	}
 	return nil
+}
+
+// sameFile compares two destinations as the filesystem sees them (symlinks,
+// case-insensitive volumes), falling back to the cleaned path when one does
+// not exist yet.
+func sameFile(a, b string) bool {
+	if filepath.Clean(a) == filepath.Clean(b) {
+		return true
+	}
+	ra, rb := canonical(a), canonical(b)
+	if ra == rb {
+		return true
+	}
+	fa, ea := os.Stat(a)
+	fb, eb := os.Stat(b)
+	return ea == nil && eb == nil && os.SameFile(fa, fb)
+}
+
+// canonical resolves symlinks in the nearest existing parent of p.
+func canonical(p string) string {
+	dir, base := filepath.Dir(p), filepath.Base(p)
+	if r, err := filepath.EvalSymlinks(dir); err == nil {
+		return filepath.Join(r, base)
+	}
+	return filepath.Clean(p)
+}
+
+func absOrSame(p string) string {
+	if a, err := filepath.Abs(p); err == nil {
+		return a
+	}
+	return p
 }
 
 // policyID fingerprints how a clean copy is made; when it changes, a cached
@@ -735,8 +907,8 @@ func runPull(args []string) error {
 	if err != nil {
 		return err
 	}
-	if fs.NArg() < 1 || outPath == "" {
-		return fmt.Errorf("usage: sklint pull [flags] <url> -o <dest-path>")
+	if fs.NArg() != 1 || outPath == "" {
+		return fmt.Errorf("usage: sklint pull [flags] <url> -o <dest-path> (one URL)")
 	}
 	rawURL := fs.Arg(0)
 	// Stored absolute (or under ~/), so `sklint update` writes the same file from any directory.
@@ -750,7 +922,7 @@ func runPull(args []string) error {
 	}
 	checkLock := func(lf *upstream.Lockfile) error {
 		for n, e := range lf.Skills {
-			same := upstream.ExpandPath(e.Dest) == dest
+			same := sameFile(upstream.ExpandPath(e.Dest), dest)
 			if n == name && !same {
 				return fmt.Errorf("lockfile already tracks a skill named %q at %s; pass --name to track this one separately", name, e.Dest)
 			}
@@ -788,7 +960,7 @@ func runPull(args []string) error {
 	}
 	sem := make(chan struct{}, conc)
 	content := effectiveContent(dest, fetched.Content, keepExistingFM, os.Stderr)
-	rep, err := analyzeContent(ctx, name, rawURL, circuit.Options{Mode: mode, DestPath: outPath}, content, j, cache.New(""), &cache.Group{}, sem, cf.noCache)
+	rep, err := analyzeContent(ctx, name, rawURL, circuit.Options{Mode: mode, DestPath: outPath}, content, j, cache.New(""), sem, cf.noCache)
 	if err != nil {
 		return err
 	}
@@ -803,7 +975,11 @@ func runPull(args []string) error {
 	}
 
 	if rep.Counts["BLOCK"] > 0 {
-		return fmt.Errorf("refusing to write %s: %d BLOCK finding(s) detected", dest, rep.Counts["BLOCK"])
+		msg := fmt.Sprintf("refusing to write %s: %d BLOCK finding(s) detected", dest, rep.Counts["BLOCK"])
+		if cf.ci {
+			return exitError{3, msg}
+		}
+		return errors.New(msg)
 	}
 	if dryRun {
 		return nil
@@ -858,17 +1034,13 @@ func runUpdate(args []string) error {
 		return err
 	}
 	cf.expandPaths()
+	if fs.NArg() > 0 {
+		return fmt.Errorf("update takes no arguments; it refreshes every skill in %s", cf.lockfile)
+	}
 	keepExistingFM := preserveFM && !updateFM
 	mode, err := circuit.ParseMode(cf.mode)
 	if err != nil {
 		return err
-	}
-	if !dryRun {
-		unlock, err := upstream.LockLockfile(cf.lockfile)
-		if err != nil {
-			return err
-		}
-		defer unlock()
 	}
 	lf, err := upstream.LoadLockfile(cf.lockfile)
 	if err != nil {
@@ -888,7 +1060,6 @@ func runUpdate(args []string) error {
 	ctx := context.Background()
 	httpClient := judge.NewHTTPClient(time.Duration(cf.timeoutSec) * time.Second)
 	store := cache.New("")
-	sf := &cache.Group{}
 	conc := cf.concurrency
 	if conc < 1 {
 		conc = 1
@@ -897,6 +1068,7 @@ func runUpdate(args []string) error {
 	var reports []render.Report
 	var failures []string
 	blocked := 0
+	changed := map[string]upstream.LockEntry{}
 
 	names := make([]string, 0, len(lf.Skills))
 	for k := range lf.Skills {
@@ -911,13 +1083,13 @@ func runUpdate(args []string) error {
 		// copy is missing or edited, or the policy or frontmatter choice changed.
 		etag, lastMod := entry.ETag, entry.LastModified
 		onDisk, readErr := os.ReadFile(dest)
-		if readErr != nil || upstream.SHA256Hex(string(onDisk)) != entry.CleanSHA256 || entry.Policy != policy || updateFM || cf.noCache {
+		if readErr != nil || upstream.SHA256Hex(string(onDisk)) != entry.CleanSHA256 || entry.Policy != policy || !keepExistingFM || cf.noCache {
 			etag, lastMod = "", ""
 		}
 		fetched, err := upstream.Fetch(ctx, httpClient, entry.URL, etag, lastMod, cf.maxRetries)
 		if err != nil {
 			failures = append(failures, fmt.Sprintf("%s: %v", name, err))
-			fmt.Fprintf(os.Stderr, "FAILED %s: %v\n", name, err)
+			fmt.Fprintf(os.Stderr, "FAILED %s: %s\n", name, sanitizeTerminal(err.Error()))
 			continue
 		}
 		if fetched.NotModified {
@@ -925,10 +1097,11 @@ func runUpdate(args []string) error {
 			continue
 		}
 		content := effectiveContent(dest, fetched.Content, keepExistingFM, os.Stderr)
-		rep, err := analyzeContent(ctx, name, entry.URL, circuit.Options{Mode: mode, DestPath: entry.Dest}, content, j, store, sf, sem, cf.noCache)
+		rep, err := analyzeContent(ctx, name, entry.URL, circuit.Options{Mode: mode, DestPath: entry.Dest}, content, j, store, sem, cf.noCache)
 		if err != nil {
 			failures = append(failures, fmt.Sprintf("%s: %v", name, err))
-			fmt.Fprintf(os.Stderr, "FAILED %s: %v\n", name, err)
+			fmt.Fprintf(os.Stderr, "FAILED %s: %s\n", name, sanitizeTerminal(err.Error()))
+			reports = append(reports, render.Report{Label: name, Source: entry.URL, Provider: j.Provider(), Model: j.Model(), Error: err.Error()})
 			continue
 		}
 		reports = append(reports, rep)
@@ -954,31 +1127,58 @@ func runUpdate(args []string) error {
 		entry.CleanSHA256 = upstream.SHA256Hex(rep.AfterMD)
 		entry.Policy = policy
 		entry.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
-		lf.Skills[name] = entry
+		changed[name] = entry
+	}
+	// Record what succeeded first, even when other skills or reports fail. The
+	// lock is held only for this short merge into the current lockfile, never
+	// across network or model calls.
+	if !dryRun && len(changed) > 0 {
+		if err := saveEntries(cf.lockfile, changed); err != nil {
+			return err
+		}
+	}
+	if reports == nil {
+		reports = []render.Report{}
 	}
 	if err := emitReports(cf, reports); err != nil {
-		return err
+		failures = append(failures, fmt.Sprintf("report: %v", err))
 	}
 	if cf.htmlOut != "" && len(reports) > 0 {
 		if err := render.WriteHTML(reports, cf.htmlOut); err != nil {
-			return err
-		}
-		fmt.Fprintf(os.Stderr, "wrote HTML diff: %s\n", cf.htmlOut)
-	}
-	if !dryRun {
-		// Whatever succeeded is recorded, even when other skills failed.
-		if err := upstream.SaveLockfile(cf.lockfile, lf); err != nil {
-			return err
+			failures = append(failures, fmt.Sprintf("html: %v", err))
+		} else {
+			fmt.Fprintf(os.Stderr, "wrote HTML diff: %s\n", cf.htmlOut)
 		}
 	}
 	if len(failures) > 0 {
-		return fmt.Errorf("%d skill(s) failed: %s", len(failures), strings.Join(failures, "; "))
+		return fmt.Errorf("%d failure(s): %s", len(failures), strings.Join(failures, "; "))
 	}
 	if blocked > 0 {
+		msg := fmt.Sprintf("%d skill(s) not updated because of BLOCK findings", blocked)
 		if cf.ci {
-			os.Exit(3)
+			return exitError{3, msg}
 		}
-		return fmt.Errorf("%d skill(s) not updated because of BLOCK findings", blocked)
+		return errors.New(msg)
 	}
 	return nil
+}
+
+// saveEntries merges updated entries into the lockfile as it is now, under
+// the lock, so a concurrent pull's new entries survive.
+func saveEntries(path string, changed map[string]upstream.LockEntry) error {
+	unlock, err := upstream.LockLockfile(path)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	lf, err := upstream.LoadLockfile(path)
+	if err != nil {
+		return err
+	}
+	for n, e := range changed {
+		if cur, ok := lf.Skills[n]; ok && cur.URL == e.URL && cur.Dest == e.Dest {
+			lf.Skills[n] = e
+		}
+	}
+	return upstream.SaveLockfile(path, lf)
 }

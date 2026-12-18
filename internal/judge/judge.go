@@ -220,6 +220,17 @@ func NewHTTPClient(timeout time.Duration) *http.Client {
 	return &http.Client{
 		Transport: tr,
 		Timeout:   timeout,
+		// Judge POSTs carry API keys and skill text: never follow a redirect
+		// to another origin with them.
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if req.Method != http.MethodGet && req.Method != http.MethodHead {
+				return http.ErrUseLastResponse
+			}
+			if len(via) >= 10 {
+				return fmt.Errorf("too many redirects")
+			}
+			return nil
+		},
 	}
 }
 
@@ -398,7 +409,7 @@ func backoffDuration(attempt int, retryAfter string) time.Duration {
 		}
 	}
 	// Full-jitter exponential backoff: base 250ms, cap 10s
-	base := 250 * time.Millisecond << attempt
+	base := 250 * time.Millisecond << min(attempt, 6)
 	if base > 10*time.Second {
 		base = 10 * time.Second
 	}

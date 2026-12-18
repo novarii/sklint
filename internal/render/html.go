@@ -62,7 +62,7 @@ func WriteHTML(reports []Report, outPath string) error {
 			if isChanged {
 				dataCh = "1"
 			}
-			escText := html.EscapeString(b.Text)
+			escText := html.EscapeString(safe(b.Text))
 
 			var trace strings.Builder
 			if isChanged {

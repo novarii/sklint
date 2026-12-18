@@ -43,7 +43,7 @@ By default, `sklint pull` and `sklint update`:
 
 Tested on 100 uniformly sampled skills from all 20,000 `skills.sh` entries (21,611 lines, 7,741 blocks, 7,596 judged) with `typesafe` / `jev-1.16.0`:
 
-- **Cold run:** `33s` (~230 blocks/sec, 0 errors, 91 MB peak RSS)
+- **Cold run:** `34s` (~230 blocks/sec, 0 errors, 91 MB peak RSS)
 - **Warm cache:** `0.1–0.4s`
 - **Collateral damage:** `0` false `BLOCK`s, `0` destructive hits on code/methodology/config blocks (`95%` precision w/ borderline on destructive actions)
 - **Clean-corpus test:** `0` false positives across all 24 `emilkowalski/skills` `SKILL.md` files (4,274 lines, `6.5s` cold)
