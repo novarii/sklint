@@ -35,7 +35,7 @@ const QuestionsVersion = "v5"
 
 // SanitizerVersion changes whenever splitting, decisions or rewriting change,
 // so installed skills cleaned by an older build are re-judged on update.
-const SanitizerVersion = "s3"
+const SanitizerVersion = "s4"
 
 // Questions are 5 atomic, independent System-One binary judgments.
 // Zero policy/decision logic is stuffed into criteria — code makes decisions.

@@ -8,8 +8,10 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 
+	"github.com/novarii/sklint/internal/circuit"
 	"github.com/novarii/sklint/internal/upstream"
 )
 
@@ -169,5 +171,60 @@ func TestLintRefusesOversizedFile(t *testing.T) {
 	})
 	if err == nil || !strings.Contains(err.Error(), "larger than") {
 		t.Fatalf("lint accepted an oversized file: %v", err)
+	}
+}
+
+func TestPolicyChangeForcesFullFetch(t *testing.T) {
+	if circuit.SanitizerVersion == "s3" {
+		t.Fatal("SanitizerVersion must move past s3 (hidden-character rules changed)")
+	}
+	js := judgeServer(t)
+	defer js.Close()
+	body := "---\nname: demo\ndescription: Demo.\n---\n\nRun `demo go`.\n"
+	var conditional, full int32
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("If-None-Match") == `"v1"` {
+			atomic.AddInt32(&conditional, 1)
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
+		atomic.AddInt32(&full, 1)
+		w.Header().Set("ETag", `"v1"`)
+		_, _ = w.Write([]byte(body))
+	}))
+	defer up.Close()
+	dir := t.TempDir()
+	t.Setenv("SKLINT_CACHE_DIR", filepath.Join(dir, "cache"))
+	lock := filepath.Join(dir, "lock.json")
+	common := []string{"--provider", "typesafe", "--base-url", js.URL, "--api-key", "k", "--lockfile", lock}
+	captureStdout(t, func() {
+		if err := runPull(append([]string{up.URL + "/SKILL.md", "-o", filepath.Join(dir, "demo", "SKILL.md")}, common...)); err != nil {
+			t.Error(err)
+		}
+		// Same policy, same ETag: a conditional request.
+		if err := runUpdate(common); err != nil {
+			t.Error(err)
+		}
+	})
+	if conditional != 1 || full != 1 {
+		t.Fatalf("conditional=%d full=%d", conditional, full)
+	}
+	// An install made under an older sanitizer: re-fetched and re-judged.
+	lf, _ := upstream.LoadLockfile(lock)
+	e := lf.Skills["demo"]
+	e.Policy = strings.Replace(e.Policy, "|"+circuit.SanitizerVersion+"|", "|s3|", 1)
+	lf.Skills["demo"] = e
+	_ = upstream.SaveLockfile(lock, lf)
+	captureStdout(t, func() {
+		if err := runUpdate(common); err != nil {
+			t.Error(err)
+		}
+	})
+	if conditional != 1 || full != 2 {
+		t.Fatalf("policy change trusted the ETag: conditional=%d full=%d", conditional, full)
+	}
+	lf, _ = upstream.LoadLockfile(lock)
+	if !strings.Contains(lf.Skills["demo"].Policy, "|"+circuit.SanitizerVersion+"|") {
+		t.Fatalf("policy not refreshed: %s", lf.Skills["demo"].Policy)
 	}
 }
