@@ -1,6 +1,7 @@
 package upstream
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -15,6 +16,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/novarii/sklint/internal/jsonx"
 	"github.com/novarii/sklint/internal/markdown"
 	"github.com/novarii/sklint/internal/redact"
 )
@@ -96,10 +98,17 @@ func Fetch(ctx context.Context, client *http.Client, rawURL, etag, lastMod strin
 	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" {
 		return FetchResult{}, fmt.Errorf("not an http(s) URL: %q", redact.URL(rawURL))
 	}
-	// Never follow a redirect from https down to plain http.
+	// Never follow a redirect from https down to plain http, or anywhere
+	// but http(s). redirected records whether this attempt followed any
+	// redirect, even one back to the URL asked for.
+	var redirected bool
 	c := *client
 	c.Transport = checkLocation{cmpOr(client.Transport, http.DefaultTransport)}
 	c.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		redirected = true
+		if req.URL.Scheme != "https" && req.URL.Scheme != "http" {
+			return errBadRedirect
+		}
 		req.Header.Del("Referer") // a signed URL's query must not travel on
 		// Validators belong to the URL asked for: another URL's 304 would
 		// vouch for content it never served.
@@ -153,6 +162,7 @@ func Fetch(ctx context.Context, client *http.Client, rawURL, etag, lastMod strin
 			req.Header.Set("If-Modified-Since", lastMod)
 		}
 
+		redirected = false
 		resp, err := c.Do(req)
 		if err != nil {
 			if ctx.Err() != nil {
@@ -170,7 +180,6 @@ func Fetch(ctx context.Context, client *http.Client, rawURL, etag, lastMod strin
 			lastErr = fail(readErr)
 			continue
 		}
-		redirected := resp.Request.URL.String() != req.URL.String()
 		switch {
 		case resp.StatusCode == http.StatusNotModified && conditional && redirected:
 			// A 304 from a URL the validators don't belong to says
@@ -193,12 +202,15 @@ func Fetch(ctx context.Context, client *http.Client, rawURL, etag, lastMod strin
 				return FetchResult{}, fmt.Errorf("GET %s returned an HTML page, not markdown (use the raw file URL)", redact.URL(rawURL))
 			}
 			txt := string(body)
+			if redirected {
+				// The validators belong to wherever it redirected this time.
+				return FetchResult{Content: txt, SHA256: SHA256Hex(txt), Redirected: true}, nil
+			}
 			return FetchResult{
 				Content:      txt,
 				ETag:         resp.Header.Get("ETag"),
 				LastModified: resp.Header.Get("Last-Modified"),
 				SHA256:       SHA256Hex(txt),
-				Redirected:   redirected,
 			}, nil
 		}
 		lastErr = fmt.Errorf("GET %s -> HTTP %d", redact.URL(rawURL), resp.StatusCode)
@@ -262,14 +274,45 @@ func LoadLockfile(path string) (*Lockfile, error) {
 	if err != nil {
 		return nil, err
 	}
-	var lf Lockfile
-	if err := json.Unmarshal(raw, &lf); err != nil {
+	lf, err := parseLockfile(raw)
+	if err != nil {
+		return nil, fmt.Errorf("lockfile %s: %w", path, err)
+	}
+	return lf, nil
+}
+
+// parseLockfile decodes a lockfile strictly: one object with version 1 and
+// a skills object (no other keys, none repeated), each entry naming its
+// URL and destination. Anything else is an error, never an empty lockfile.
+func parseLockfile(raw []byte) (*Lockfile, error) {
+	if err := jsonx.UniqueKeys(raw); err != nil {
 		return nil, err
 	}
-	if lf.Skills == nil {
-		lf.Skills = map[string]LockEntry{}
+	var top struct {
+		Version *int                  `json:"version"`
+		Skills  map[string]*LockEntry `json:"skills"`
 	}
-	return &lf, nil
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&top); err != nil {
+		return nil, err
+	}
+	switch {
+	case bytes.Equal(bytes.TrimSpace(raw), []byte("null")):
+		return nil, errors.New("is null")
+	case top.Version == nil || *top.Version != 1:
+		return nil, errors.New("missing or unsupported version (want 1)")
+	case top.Skills == nil:
+		return nil, errors.New("missing skills")
+	}
+	lf := &Lockfile{Version: 1, Skills: make(map[string]LockEntry, len(top.Skills))}
+	for n, e := range top.Skills {
+		if e == nil || e.URL == "" || e.Dest == "" {
+			return nil, fmt.Errorf("entry %q lacks a url or dest", n)
+		}
+		lf.Skills[n] = *e
+	}
+	return lf, nil
 }
 
 func SaveLockfile(path string, lf *Lockfile) error {
