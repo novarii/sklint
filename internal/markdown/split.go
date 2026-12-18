@@ -513,9 +513,10 @@ func Split(content string) []Block {
 			continue
 		}
 
-		// Flush a list item before an unindented paragraph line, while
-		// preserving indented continuation lines as part of the list item.
-		if inListItem && ind == 0 {
+		// Flush a list item before an unindented paragraph line or a line
+		// opening with a comment closer, while preserving indented
+		// continuation lines as part of the list item.
+		if inListItem && (ind == 0 || strings.HasPrefix(stripped, "-->")) {
 			flush(i)
 		}
 

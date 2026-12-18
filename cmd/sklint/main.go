@@ -1482,6 +1482,8 @@ func commitSkill(c skillCommit) (bool, error) {
 	// Write and restore the file itself, never replacing a symlink with a copy.
 	if real, err := filepath.EvalSymlinks(dest); err == nil {
 		dest = real
+	} else if fi, lerr := os.Lstat(dest); lerr == nil && fi.Mode()&os.ModeSymlink != 0 {
+		return false, fmt.Errorf("%s is a broken symlink; refusing to replace it", dest)
 	}
 	restore, err := snapshotFile(dest)
 	if err != nil {

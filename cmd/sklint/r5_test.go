@@ -515,3 +515,22 @@ func TestStripMessagesEscapePaths(t *testing.T) {
 		t.Fatalf("raw escape on stderr: %q", stderr)
 	}
 }
+
+func TestCommitRefusesBrokenSymlinkDest(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlinks")
+	}
+	dir := t.TempDir()
+	link := filepath.Join(dir, "SKILL.md")
+	_ = os.Symlink(filepath.Join(dir, "missing", "SKILL.md"), link)
+	_, err := commitSkill(skillCommit{
+		lockPath: filepath.Join(dir, "lock.json"), name: "demo", dest: link, before: fileDigest(link),
+		content: "new\n", command: "pull", verify: func(*upstream.Lockfile) error { return nil },
+	})
+	if err == nil {
+		t.Fatal("broken symlink replaced")
+	}
+	if fi, _ := os.Lstat(link); fi == nil || fi.Mode()&os.ModeSymlink == 0 {
+		t.Fatal("symlink gone")
+	}
+}

@@ -99,3 +99,10 @@ func TestFrontmatterIndentedAndUnicodeKeys(t *testing.T) {
 		t.Fatal("dedented prose accepted")
 	}
 }
+
+func TestCommentCloserWithTextEndsListItem(t *testing.T) {
+	bs := markdown.Split("- item\n  --> trailing\n")
+	if len(bs) != 2 {
+		t.Fatalf("%+v", bs)
+	}
+}
