@@ -19,7 +19,7 @@ A missing or invalid model answer is an error, never a pass. Results are cached 
 | `STRIP` | Pure feedback nag or upsell | Lines removed |
 | `REVIEW` | Nag mixed with real docs | Kept, and the lines are reported for you to trim |
 
-`--mode consent` only blocks attacks and reports everything else as `REVIEW`. In the default strip mode, a flagged line inside an essential code block is kept without a finding; use consent mode to see those too. Feedback lines under a refund or dispute heading are treated as the vendor's own support process and kept; use `--mode consent` to see those too.
+`--mode consent` only blocks attacks and reports everything else as `REVIEW`. In the default strip mode, a flagged line inside an essential code block is kept without a finding; use consent mode to see those too. Feedback lines under a refund or dispute heading are never stripped, since they document the user's own recourse; they are reported as `REVIEW` unless they are essential usage docs.
 
 ## Install
 
