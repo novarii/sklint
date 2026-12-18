@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/novarii/sklint/internal/circuit"
+	"github.com/novarii/sklint/internal/jsonx"
 	"github.com/novarii/sklint/internal/markdown"
 )
 
@@ -85,6 +86,9 @@ func (j *OpenAICompatJudge) Evaluate(ctx context.Context, b markdown.Block, qs [
 	content = strings.TrimSpace(content)
 
 	var parsed map[string]any
+	if err := jsonx.UniqueKeys([]byte(content)); err != nil {
+		return Result{}, fmt.Errorf("%s structured output: %w", j.provider, err)
+	}
 	if err := json.Unmarshal([]byte(content), &parsed); err != nil {
 		return Result{}, fmt.Errorf("%s failed parsing structured output %q: %w", j.provider, content, err)
 	}

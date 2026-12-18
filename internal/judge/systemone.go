@@ -2,8 +2,11 @@ package judge
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
 
 	"github.com/novarii/sklint/internal/circuit"
+	"github.com/novarii/sklint/internal/jsonx"
 	"github.com/novarii/sklint/internal/markdown"
 )
 
@@ -24,9 +27,19 @@ type sysOneNoulSchema struct {
 }
 
 type sysOneResponse struct {
-	Model   string                       `json:"model"`
-	Answers map[string]sysOneAnswerEntry `json:"answers"`
-	Nouls   map[string]sysOneAnswerEntry `json:"nouls"`
+	Model   string    `json:"model"`
+	Answers answerMap `json:"answers"`
+	Nouls   answerMap `json:"nouls"`
+}
+
+// answerMap is an answers object in which no question appears twice.
+type answerMap map[string]sysOneAnswerEntry
+
+func (m *answerMap) UnmarshalJSON(raw []byte) error {
+	if err := jsonx.UniqueKeys(raw); err != nil {
+		return fmt.Errorf("answers: %w", err)
+	}
+	return json.Unmarshal(raw, (*map[string]sysOneAnswerEntry)(m))
 }
 
 type sysOneAnswerEntry struct {

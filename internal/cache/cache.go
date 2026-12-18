@@ -10,6 +10,7 @@ import (
 	"sync"
 
 	"github.com/novarii/sklint/internal/circuit"
+	"github.com/novarii/sklint/internal/jsonx"
 	"github.com/novarii/sklint/internal/markdown"
 )
 
@@ -98,16 +99,18 @@ func (s *Store) Get(provider, model, key string) (Entry, bool) {
 	if err != nil {
 		return Entry{}, false
 	}
-	// Decode strictly: a null or missing probability is not a zero.
+	// Decode strictly: a null or missing probability is not a zero, and a
+	// question scored twice is not an answer.
 	var strict struct {
-		Model  string              `json:"model"`
-		Scores map[string]*float64 `json:"scores"`
+		Model  string          `json:"model"`
+		Scores json.RawMessage `json:"scores"`
 	}
-	if err := json.Unmarshal(raw, &strict); err != nil {
+	var scores map[string]*float64
+	if err := json.Unmarshal(raw, &strict); err != nil || jsonx.UniqueKeys(strict.Scores) != nil || json.Unmarshal(strict.Scores, &scores) != nil {
 		return Entry{}, false
 	}
-	e := Entry{Model: strict.Model, Scores: make(map[string]float64, len(strict.Scores))}
-	for k, v := range strict.Scores {
+	e := Entry{Model: strict.Model, Scores: make(map[string]float64, len(scores))}
+	for k, v := range scores {
 		if v == nil {
 			return Entry{}, false
 		}

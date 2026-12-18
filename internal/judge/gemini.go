@@ -30,8 +30,8 @@ type geminiCriteria struct {
 
 // geminiDecisionResp has no "nouls" fallback field, unlike sysOneResponse.
 type geminiDecisionResp struct {
-	Model   string                       `json:"model"`
-	Answers map[string]sysOneAnswerEntry `json:"answers"`
+	Model   string    `json:"model"`
+	Answers answerMap `json:"answers"`
 }
 
 func (j *GeminiJudge) Evaluate(ctx context.Context, b markdown.Block, qs []circuit.Question) (Result, error) {
