@@ -106,3 +106,9 @@ func TestCommentCloserWithTextEndsListItem(t *testing.T) {
 		t.Fatalf("%+v", bs)
 	}
 }
+
+func TestFrontmatterCommentsAnyIndent(t *testing.T) {
+	if !markdown.HasFrontmatter("---\n# generated\n  name: demo\n  # note\n  description: x\n---\nBody.\n") {
+		t.Fatal("comments broke indented frontmatter")
+	}
+}

@@ -160,17 +160,19 @@ func frontmatterEnd(lines []string) int {
 			}
 			return end
 		}
-		if l == "" || strings.HasPrefix(l, "\t") {
+		// Blank lines, tab-indented lines and comments (at any indent) are
+		// never root keys.
+		if l == "" || strings.HasPrefix(l, "\t") || strings.HasPrefix(strings.TrimSpace(l), "#") {
 			continue
 		}
 		ind := len(l) - len(strings.TrimLeft(l, " "))
-		if root < 0 && !strings.HasPrefix(strings.TrimSpace(l), "#") {
+		if root < 0 {
 			root = ind
 		}
 		switch {
 		case root >= 0 && ind < root:
 			return -1 // less indented than the root keys: not YAML we trust
-		case ind == root || root < 0:
+		case ind == root:
 			if skillKeyRe.MatchString(l[ind:]) {
 				hasKey = true
 			}
