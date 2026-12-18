@@ -222,14 +222,9 @@ func NewHTTPClient(timeout time.Duration) *http.Client {
 		Timeout:   timeout,
 		// Judge POSTs carry API keys and skill text: never follow a redirect
 		// to another origin with them.
-		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			if req.Method != http.MethodGet && req.Method != http.MethodHead {
-				return http.ErrUseLastResponse
-			}
-			if len(via) >= 10 {
-				return fmt.Errorf("too many redirects")
-			}
-			return nil
+		// (Go turns a redirected POST into a GET before asking, so refuse all.)
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
 		},
 	}
 }
@@ -392,12 +387,11 @@ func doJSONWithRetry(ctx context.Context, client *http.Client, url string, heade
 
 func backoffDuration(attempt int, retryAfter string) time.Duration {
 	if retryAfter != "" {
-		if secs, err := strconv.ParseFloat(strings.TrimSpace(retryAfter), 64); err == nil && secs > 0 {
-			d := time.Duration(secs * float64(time.Second))
-			if d > 30*time.Second {
-				d = 30 * time.Second
+		if secs, err := strconv.ParseFloat(strings.TrimSpace(retryAfter), 64); err == nil && secs > 0 && !math.IsNaN(secs) {
+			if secs > 30 {
+				return 30 * time.Second
 			}
-			return d
+			return time.Duration(secs * float64(time.Second))
 		}
 		if t, err := http.ParseTime(retryAfter); err == nil {
 			if d := time.Until(t); d > 0 {

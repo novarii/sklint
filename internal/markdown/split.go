@@ -125,7 +125,12 @@ func ExtractMeta(frontmatter string) SkillMeta {
 	return meta
 }
 
-var skillKeyRe = regexp.MustCompile(`^(?:name|description)\s*:`)
+var (
+	skillKeyRe = regexp.MustCompile(`^["']?(?:name|description)["']?\s*:`)
+	// yamlTopRe: what may start an unindented line inside YAML frontmatter
+	// (keys, quoted keys, sequence items, comments, flow closers).
+	yamlTopRe = regexp.MustCompile(`^(?:["']?[A-Za-z0-9_$][^:]*["']?\s*:(?:\s|$)|- |-$|#|[\]}])`)
+)
 
 // frontmatterEnd returns the index of the line closing a leading YAML
 // frontmatter block, or -1. Delimiters sit at column 0 (`---` opens; `---` or
@@ -148,6 +153,10 @@ func frontmatterEnd(lines []string) int {
 		}
 		if skillKeyRe.MatchString(l) {
 			hasKey = true
+		}
+		// Unindented prose means the opening --- was a rule, not frontmatter.
+		if l != "" && !strings.HasPrefix(l, " ") && !strings.HasPrefix(l, "\t") && !yamlTopRe.MatchString(l) {
+			return -1
 		}
 	}
 	return -1
@@ -182,7 +191,8 @@ func SpliceFrontmatter(existingContent, newContent string) (merged, existingFM, 
 	}
 	upFM, upRest, hasUp := ExtractFrontmatter(newContent)
 	if !hasUp {
-		body := strings.TrimLeft(strings.ReplaceAll(newContent, "\r\n", "\n"), "\n")
+		// Only leading blank lines go; the body keeps its bytes.
+		body := strings.TrimLeft(newContent, "\r\n")
 		if body == "" {
 			return exFM + "\n", exFM, "", true
 		}
@@ -190,6 +200,10 @@ func SpliceFrontmatter(existingContent, newContent string) (merged, existingFM, 
 	}
 	if exFM == upFM {
 		return newContent, exFM, upFM, false
+	}
+	if strings.ReplaceAll(exFM, "\r\n", "\n") == strings.ReplaceAll(upFM, "\r\n", "\n") {
+		// Same frontmatter, other line endings: keep the local bytes, no notice.
+		return exFM + "\n" + upRest, exFM, upFM, false
 	}
 	if upRest == "" {
 		return exFM + "\n", exFM, upFM, true
@@ -292,6 +306,7 @@ func Split(content string) []Block {
 	bufStart := i + 1
 	inFence := false
 	isCode := false
+	fenceIndent := 0
 	var fenceChar byte
 	fenceLen := 0
 	inListItem := false
@@ -327,7 +342,7 @@ func Split(content string) []Block {
 
 		if inFence {
 			buf = append(buf, line)
-			if ch, flen, info, ok := parseFenceIndent(line, 1<<30); ok && ch == fenceChar && flen >= fenceLen && info == "" {
+			if ch, flen, info, ok := parseFenceIndent(line, fenceIndent+3); ok && ch == fenceChar && flen >= fenceLen && info == "" {
 				inFence = false
 				fenceChar = 0
 				fenceLen = 0
@@ -351,10 +366,11 @@ func Split(content string) []Block {
 			}
 		}
 		if ch, flen, _, isFence := parseFenceIndent(fenceLine, maxIndent); isFence {
-			if !inListItem || fenceLine != line {
-				flush(i)
-				bufStart = i + 1
-			}
+			// A fence is always its own block: prose before it (a list item's
+			// text included) stays prose, and the code stays code.
+			flush(i)
+			bufStart = i + 1
+			fenceIndent = len(line) - len(strings.TrimLeft(line, " "))
 			buf = append(buf, line)
 			inFence = true
 			isCode = true

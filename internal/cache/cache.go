@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
-	"regexp"
 	"strings"
 	"sync"
 
@@ -151,45 +150,10 @@ func (s *Store) Clear() error {
 	s.mu.Lock()
 	s.mem = make(map[string]Entry)
 	s.mu.Unlock()
-	// Only sklint's own namespace, plus pre-namespace entries (vN/<provider>/..
-	// /<2 hex>/<64 hex>.json) left by older builds; never anything else.
-	if err := os.RemoveAll(filepath.Join(s.dir, namespace)); err != nil {
-		return err
-	}
-	ents, err := os.ReadDir(s.dir)
-	if os.IsNotExist(err) {
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	for _, e := range ents {
-		if e.IsDir() && versionDirRe.MatchString(e.Name()) && onlyLegacyEntries(filepath.Join(s.dir, e.Name())) {
-			if err := os.RemoveAll(filepath.Join(s.dir, e.Name())); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
+	// Only sklint's own namespace; never anything else under the root, which
+	// may be shared with other tools.
+	return os.RemoveAll(filepath.Join(s.dir, namespace))
 }
-
-var legacyEntryRe = regexp.MustCompile(`^[0-9a-f]{64}\.json(\.tmp|\.[0-9]+\.tmp)?$`)
-
-// onlyLegacyEntries is true when every file under dir looks like an old sklint
-// cache entry, so the directory is safe to delete.
-func onlyLegacyEntries(dir string) bool {
-	ok := true
-	_ = filepath.WalkDir(dir, func(p string, d os.DirEntry, err error) error {
-		if err != nil || (!d.IsDir() && !legacyEntryRe.MatchString(d.Name()) && !strings.HasPrefix(d.Name(), ".entry.")) {
-			ok = false
-			return filepath.SkipAll
-		}
-		return nil
-	})
-	return ok
-}
-
-var versionDirRe = regexp.MustCompile(`^v\d+$`)
 
 // Singleflight deduplicates concurrent identical block evaluations in the same run.
 type flight struct {

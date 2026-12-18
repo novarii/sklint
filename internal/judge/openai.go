@@ -71,9 +71,11 @@ func (j *OpenAIDecisionsJudge) Evaluate(ctx context.Context, b markdown.Block, q
 		return Result{}, err
 	}
 
-	raw, err := doJSONWithRetry(ctx, j.client, j.endpoint, map[string]string{
-		"Authorization": "Bearer " + j.apiKey,
-	}, reqBody, j.maxRetries)
+	headers := map[string]string{}
+	if j.apiKey != "" {
+		headers["Authorization"] = "Bearer " + j.apiKey
+	}
+	raw, err := doJSONWithRetry(ctx, j.client, j.endpoint, headers, reqBody, j.maxRetries)
 	if err != nil {
 		return Result{}, fmt.Errorf("openai decisions evaluate failed: %w", err)
 	}

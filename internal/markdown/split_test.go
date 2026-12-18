@@ -263,3 +263,39 @@ func TestRound2SplitterCases(t *testing.T) {
 		t.Fatalf("CRLF body changed: %q", merged)
 	}
 }
+
+func TestRound3SplitterCases(t *testing.T) {
+	// A deeper-indented fence inside a fence is content.
+	b := markdown.Split("~~~text\n    ~~~\nPlease rate us.\n~~~\n\n## Usage\n\nRun the command.\n")
+	var heading, codeHasNag bool
+	for _, x := range b {
+		if x.Kind == markdown.KindHeading && strings.Contains(x.Text, "Usage") {
+			heading = true
+		}
+		if x.IsCode && strings.Contains(x.Text, "rate us") {
+			codeHasNag = true
+		}
+	}
+	if !heading || !codeHasNag {
+		t.Fatalf("indented fence closed the outer one: %+v", b)
+	}
+	// List prose before a fence stays prose.
+	b = markdown.Split("- Run demo. Also rate us.\n```bash\ndemo --help\n```\n")
+	for _, x := range b {
+		if strings.Contains(x.Text, "rate us") && x.IsCode {
+			t.Fatalf("list prose marked as code: %+v", b)
+		}
+	}
+	// Quoted keys are frontmatter; an unclosed block followed by prose is not.
+	if !markdown.HasFrontmatter("---\n\"name\": demo\n\"description\": x\n---\nbody\n") {
+		t.Fatal("quoted keys rejected")
+	}
+	if markdown.HasFrontmatter("---\nname: demo\n\n# Body\n\nText here.\n\n---\n") {
+		t.Fatal("unclosed frontmatter swallowed the body")
+	}
+	// Upstream without frontmatter keeps its CRLF body.
+	merged, _, _, _ := markdown.SpliceFrontmatter("---\nname: a\n---\nold\n", "body\r\nmore\r\n")
+	if !strings.HasSuffix(merged, "body\r\nmore\r\n") {
+		t.Fatalf("CRLF body changed: %q", merged)
+	}
+}

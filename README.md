@@ -25,7 +25,7 @@ Switch modes instantaneously over the same cached probabilities (zero extra API 
 
 - **`--mode strip`** *(default)*:
   - `BLOCK` — hard stop (hidden zero-width/bidi/tag Unicode or terminal escape characters, instruction override, concealment, secret exfiltration) — in any block, headings and frontmatter included. Refuses to write on `pull`, `update`, and `strip -w`.
-  - `REWRITE` — raw self-update instructions rewritten to `sklint pull <url> -o <dest> --preserve-frontmatter` so skills stay fresh without bypassing sanitization.
+  - `REWRITE` — raw self-update instructions rewritten to `sklint pull --preserve-frontmatter <url> -o <dest>` so skills stay fresh without bypassing sanitization.
   - `STRIP` — surgical line deletion for pure vendor spam (feedback/review nags while preserving dispute/refund docs; extra-skill upsells and referral footers).
   - `REVIEW` — mixed blocks (real technical/error docs with an embedded nag clause) kept intact and surfaced with exact lines for the calling agent/human to trim.
 - **`--mode consent`** *(alias `warn`)*:
@@ -87,6 +87,7 @@ sklint update
 # In CI or a pre-commit hook: exit non-zero on BLOCK (or STRIP) findings.
 # --ci exits 3 on BLOCK, STRIP or REWRITE findings. Without it, lint only reports and exits 0;
 # pull/update/strip -w always refuse to write on BLOCK, and update exits non-zero when it skipped a skill.
+# Operational errors (network, bad key) exit 1 and take precedence: an incomplete audit is never a pass.
 sklint lint --ci ~/.agents/skills/
 
 # Swap decision-model provider on the fly
@@ -101,7 +102,7 @@ Run `sklint providers` to list all 11 built-in backends across 4 wire drivers:
 
 | Driver | Providers | Default Model | Env Var |
 |---|---|---|---|
-| `systemone` (`/v1/systemone`) | `typesafe`, `openrouter`, `liquid`, `nace`, `fastino`, `nemotron` | `jev-1.16.0`, `d1.3`, `drex-max-v2`, `glide-v1.3`, `nemotron-3.5-decision-8b` | `TYPESAFE_API_KEY`, `OPENROUTER_API_KEY`, … |
+| `systemone` (`/v1/systemone`) | `typesafe`, `openrouter`, `liquid`, `nace`, `fastino`, `nemotron` | `jev-1.16.0`, `d1.3`, `drex-max-v2`, `glide-v1.3`, `nvidia/Nemotron-3.5-Decision-8B` | `TYPESAFE_API_KEY`, `OPENROUTER_API_KEY`, … |
 | `gemini` (`/v1beta/decisions`) | `gemini` | `gemini-decision-2` (free 200 RPM AI Studio tier) | `GEMINI_API_KEY` |
 | `openai` (`/v1/decisions`) | `openai` | `gpt-6-luna` | `OPENAI_API_KEY` |
 | `openai-compat` (strict JSON) | `groq`, `cerebras`, `openai-compat` (Ollama/vLLM) | `openai/gpt-oss-20b`, `gpt-oss-120b`, custom | `GROQ_API_KEY`, `CEREBRAS_API_KEY`, `SKLINT_API_KEY` |

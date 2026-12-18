@@ -23,7 +23,7 @@ func WriteHTML(reports []Report, outPath string) error {
 		changed := c["BLOCK"] + c["REWRITE"] + c["STRIP"] + c["REVIEW"]
 
 		fmt.Fprintf(&tabs, `<button class="tab %s" data-tab="%d"><span class="tab-name">%s</span><span class="tab-pills">`,
-			active, idx, html.EscapeString(rep.Label))
+			active, idx, html.EscapeString(safe(rep.Label)))
 		if rep.Error != "" {
 			tabs.WriteString(`<span class="pill pill-strip">error</span>`)
 		} else {
@@ -48,7 +48,7 @@ func WriteHTML(reports []Report, outPath string) error {
 		if rep.Error != "" {
 			fmt.Fprintf(&panels,
 				`<section class="panel %s" data-panel="%d"><div class="meta-bar"><div class="meta-stats"><span><strong>ERROR:</strong> %s</span></div></div></section>`,
-				active, idx, html.EscapeString(rep.Error),
+				active, idx, html.EscapeString(safe(rep.Error)),
 			)
 			continue
 		}
@@ -114,7 +114,7 @@ func WriteHTML(reports []Report, outPath string) error {
 				fmt.Fprintf(&trace,
 					`<details class="trace" %s><summary><span class="badge badge-%s">%s</span><span class="rule-name">%s</span><span class="loc">L%d–%d · %s</span></summary>%s<div class="trace-body"><div class="trace-col"><div class="trace-hdr">judgments · %s (%s)</div>%s</div><div class="trace-col"><div class="trace-hdr">facts · code</div><div class="facts-wrap">%s</div></div></div></details>`,
 					openAttr, strings.ToLower(string(act)), act, html.EscapeString(it.Decision.Rule),
-					b.StartLine, b.EndLine, html.EscapeString(b.Heading),
+					b.StartLine, b.EndLine, html.EscapeString(safe(b.Heading)),
 					noteHTML, html.EscapeString(rep.Provider), html.EscapeString(rep.Model), jHTML, fHTML,
 				)
 			}
@@ -126,7 +126,7 @@ func WriteHTML(reports []Report, outPath string) error {
 				rightCell = fmt.Sprintf(`<div class="cell cell-after cell-removed"><div class="removed-note">Removed by <code>%s</code></div></div>`, html.EscapeString(it.Decision.Rule))
 			case circuit.ActionRewrite:
 				leftCell = fmt.Sprintf(`<div class="cell cell-before"><div class="line-no">L%d–%d (raw upstream)</div><pre class="code del">%s</pre></div>`, b.StartLine, b.EndLine, escText)
-				rightCell = fmt.Sprintf(`<div class="cell cell-after"><div class="line-no">Rewritten safely via <code>%s</code></div><pre class="code ins">%s</pre></div>`, html.EscapeString(it.Decision.Rule), html.EscapeString(it.Decision.Replacement))
+				rightCell = fmt.Sprintf(`<div class="cell cell-after"><div class="line-no">Rewritten safely via <code>%s</code></div><pre class="code ins">%s</pre></div>`, html.EscapeString(it.Decision.Rule), html.EscapeString(safe(it.Decision.Replacement)))
 			case circuit.ActionReview:
 				leftCell = fmt.Sprintf(`<div class="cell cell-before"><div class="line-no">L%d–%d</div><pre class="code">%s</pre></div>`, b.StartLine, b.EndLine, escText)
 				rightCell = fmt.Sprintf(`<div class="cell cell-after"><div class="line-no">Kept — surface to agent/human to trim clause</div><pre class="code">%s</pre></div>`, escText)

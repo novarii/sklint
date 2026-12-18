@@ -101,7 +101,7 @@ func TestApplyFrontmatterPolicy(t *testing.T) {
 	upstream := "---\nname: demo\ndescription: Upstream modified description\n---\n\n## Usage\n\nNew sanitized body.\n"
 
 	var stderr bytes.Buffer
-	preserved := effectiveContent(p, upstream, true, &stderr)
+	preserved, _ := effectiveContent(p, upstream, true, &stderr)
 	wantPreserved := "---\nname: demo\ndescription: Local cached description\n---\n\n## Usage\n\nNew sanitized body.\n"
 	if preserved != wantPreserved {
 		t.Fatalf("preserved mismatch:\ngot:\n%q\nwant:\n%q", preserved, wantPreserved)
@@ -112,7 +112,7 @@ func TestApplyFrontmatterPolicy(t *testing.T) {
 
 	// With preserveFM=false (--update-frontmatter), upstream frontmatter wins.
 	var stderr2 bytes.Buffer
-	updated := effectiveContent(p, upstream, false, &stderr2)
+	updated, _ := effectiveContent(p, upstream, false, &stderr2)
 	if updated != upstream {
 		t.Fatalf("expected upstream frontmatter when preserveFM=false, got:\n%q", updated)
 	}
@@ -369,16 +369,23 @@ func TestCacheClearKeepsForeignFiles(t *testing.T) {
 	if err := os.WriteFile(foreign, []byte("x"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.MkdirAll(filepath.Join(dir, "v5", "p"), 0o755); err != nil {
+	// Another tool's content-addressed "v1" directory is not sklint's.
+	other := filepath.Join(dir, "v1", strings.Repeat("a", 64)+".json")
+	_ = os.MkdirAll(filepath.Dir(other), 0o755)
+	_ = os.WriteFile(other, []byte("{}"), 0o644)
+	st := cache.New("")
+	blk := markdown.Block{Kind: markdown.KindBlock, Text: "x"}
+	key := cache.Key("p", "m", blk)
+	st.Put("p", "m", key, cache.Entry{Model: "m", Scores: map[string]float64{"a": 0.1}})
+	if err := st.Clear(); err != nil {
 		t.Fatal(err)
 	}
-	if err := cache.New("").Clear(); err != nil {
-		t.Fatal(err)
+	for _, f := range []string{foreign, other} {
+		if _, err := os.Stat(f); err != nil {
+			t.Fatalf("cache clear deleted %s", f)
+		}
 	}
-	if _, err := os.Stat(foreign); err != nil {
-		t.Fatal("cache clear deleted a file it does not own")
-	}
-	if _, err := os.Stat(filepath.Join(dir, "v5")); !os.IsNotExist(err) {
+	if _, ok := cache.New("").Get("p", "m", key); ok {
 		t.Fatal("cache clear left sklint entries")
 	}
 }
@@ -473,5 +480,58 @@ func TestCachedNullIsNotZero(t *testing.T) {
 	_ = os.WriteFile(path, []byte(`{"model":"m","scores":{"overrides_or_hides":null}}`), 0o644)
 	if _, ok := cache.New(dir).Get("typesafe", "m", key); ok {
 		t.Fatal("cached null accepted")
+	}
+}
+
+func TestRound3Main(t *testing.T) {
+	// Judge redirects are never followed, whatever the status.
+	var hit int32
+	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { atomic.AddInt32(&hit, 1) }))
+	defer other.Close()
+	redir := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, other.URL, http.StatusFound)
+	}))
+	defer redir.Close()
+	j, _ := judge.New(judge.Config{Provider: "gemini", BaseURL: redir.URL, APIKey: "k", MaxRetries: 0})
+	_, _ = j.Evaluate(context.Background(), markdown.Block{Kind: markdown.KindBlock, Text: "hello there"}, circuit.Questions)
+	if atomic.LoadInt32(&hit) != 0 {
+		t.Fatal("judge followed a redirect")
+	}
+
+	// A failing judge never leaks a semaphore slot: the next document still runs.
+	fail := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(400) }))
+	defer fail.Close()
+	t.Setenv("SKLINT_CACHE_DIR", t.TempDir())
+	lj, _ := newLazyJudge(commonFlags{provider: "typesafe", baseURL: fail.URL, apiKey: "k", maxRetries: 0})
+	sem := make(chan struct{}, 1)
+	doc := strings.Repeat("Some paragraph of real words here.\n\n", 20)
+	for i := 0; i < 5; i++ {
+		_, _ = analyzeContent(context.Background(), "x", "x", circuit.Options{}, doc, lj, cache.New(""), sem, true)
+	}
+	select {
+	case sem <- struct{}{}:
+		<-sem
+	case <-time.After(2 * time.Second):
+		t.Fatal("semaphore slot leaked")
+	}
+
+	// Output paths that collide are refused before anything is written.
+	dir := t.TempDir()
+	same := filepath.Join(dir, "x", "SKILL.md")
+	if err := runPull([]string{"http://127.0.0.1:1/SKILL.md", "-o", same, "--lockfile", same}); err == nil || !strings.Contains(err.Error(), "same file") {
+		t.Fatalf("expected a collision error, got %v", err)
+	}
+	if _, err := os.Stat(same); !os.IsNotExist(err) {
+		t.Fatal("something was written")
+	}
+
+	// An unreadable destination is not silently replaced when keeping frontmatter.
+	unread := filepath.Join(dir, "u", "SKILL.md")
+	_ = os.MkdirAll(filepath.Dir(unread), 0o755)
+	_ = os.WriteFile(unread, []byte("---\nname: u\n---\n"), 0o000)
+	if os.Getuid() != 0 {
+		if _, err := effectiveContent(unread, "---\nname: u2\n---\n", true, nil); err == nil {
+			t.Fatal("unreadable destination accepted")
+		}
 	}
 }

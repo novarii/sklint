@@ -53,13 +53,13 @@ func safe(s string) string {
 
 func WriteTerminal(w io.Writer, rep Report, verbose bool) {
 	if rep.Error != "" {
-		fmt.Fprintf(w, "\n=== %s (%s · %s) ===\n", safe(rep.Label), rep.Provider, rep.Model)
+		fmt.Fprintf(w, "\n=== %s (%s · %s) ===\n", safe(rep.Label), rep.Provider, safe(rep.Model))
 		fmt.Fprintf(w, "ERROR: %s\n", safe(rep.Error))
 		return
 	}
 	c := rep.Counts
 	fmt.Fprintf(w, "\n=== %s (%s · %s · %s · %d/%d cached) ===\n",
-		safe(rep.Label), rep.Provider, rep.Model,
+		safe(rep.Label), rep.Provider, safe(rep.Model),
 		(time.Duration(rep.ElapsedMs) * time.Millisecond).Round(time.Millisecond),
 		rep.CacheHits, rep.CacheHits+rep.NetworkReq,
 	)

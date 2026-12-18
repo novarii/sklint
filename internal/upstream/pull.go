@@ -2,7 +2,6 @@ package upstream
 
 import (
 	"context"
-	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -105,6 +104,9 @@ func Fetch(ctx context.Context, client *http.Client, rawURL, etag, lastMod strin
 			if ctx.Err() != nil {
 				return FetchResult{}, ctx.Err()
 			}
+			if strings.Contains(err.Error(), "refusing redirect") || strings.Contains(err.Error(), "too many redirects") {
+				return FetchResult{}, err // permanent: retrying won't help
+			}
 			lastErr = err
 			continue
 		}
@@ -119,13 +121,13 @@ func Fetch(ctx context.Context, client *http.Client, rawURL, etag, lastMod strin
 			return FetchResult{NotModified: true, ETag: etag, LastModified: lastMod}, nil
 		case resp.StatusCode == http.StatusOK:
 			if len(body) > MaxSkillBytes {
-				return FetchResult{}, fmt.Errorf("GET %s: larger than %d bytes; refusing", rawURL, MaxSkillBytes)
+				return FetchResult{}, fmt.Errorf("GET %s: larger than %d bytes; refusing", u.Redacted(), MaxSkillBytes)
 			}
 			if strings.TrimSpace(string(body)) == "" {
-				return FetchResult{}, fmt.Errorf("GET %s: empty body; refusing", rawURL)
+				return FetchResult{}, fmt.Errorf("GET %s: empty body; refusing", u.Redacted())
 			}
 			if ct := strings.ToLower(resp.Header.Get("Content-Type")); strings.HasPrefix(ct, "text/html") {
-				return FetchResult{}, fmt.Errorf("GET %s returned an HTML page, not markdown (use the raw file URL)", rawURL)
+				return FetchResult{}, fmt.Errorf("GET %s returned an HTML page, not markdown (use the raw file URL)", u.Redacted())
 			}
 			txt := string(body)
 			return FetchResult{
@@ -135,7 +137,7 @@ func Fetch(ctx context.Context, client *http.Client, rawURL, etag, lastMod strin
 				SHA256:       SHA256Hex(txt),
 			}, nil
 		}
-		lastErr = fmt.Errorf("GET %s -> HTTP %d", rawURL, resp.StatusCode)
+		lastErr = fmt.Errorf("GET %s -> HTTP %d", u.Redacted(), resp.StatusCode)
 		if resp.StatusCode < 500 && resp.StatusCode != 429 && resp.StatusCode != 408 {
 			return FetchResult{}, lastErr
 		}
@@ -208,48 +210,13 @@ func WriteAtomic(path string, data []byte) error {
 }
 
 // LockLockfile takes an exclusive, cross-process lock on the lockfile for a
-// short read-modify-write and returns its release. The lock file names its
-// owner (pid and a random token); it is only broken when that process is
-// gone, and released only by its owner.
+// short read-modify-write and returns its release. On Unix it is an OS
+// advisory lock (flock), released by the kernel if the process dies.
 func LockLockfile(path string) (func(), error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return nil, err
 	}
-	lock := path + ".lock"
-	var tok [8]byte
-	_, _ = rand.Read(tok[:])
-	me := fmt.Sprintf("%d %s", os.Getpid(), hex.EncodeToString(tok[:]))
-	deadline := time.Now().Add(30 * time.Second)
-	for {
-		f, err := os.OpenFile(lock, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
-		if err == nil {
-			_, werr := f.WriteString(me)
-			f.Close()
-			if werr != nil {
-				os.Remove(lock)
-				return nil, werr
-			}
-			return func() {
-				if b, err := os.ReadFile(lock); err == nil && string(b) == me {
-					os.Remove(lock)
-				}
-			}, nil
-		}
-		if !os.IsExist(err) {
-			return nil, err
-		}
-		if b, rerr := os.ReadFile(lock); rerr == nil {
-			var pid int
-			if _, serr := fmt.Sscanf(string(b), "%d", &pid); serr == nil && pid > 0 && !processAlive(pid) {
-				os.Remove(lock) // its owner is gone
-				continue
-			}
-		}
-		if time.Now().After(deadline) {
-			return nil, fmt.Errorf("lockfile %s is locked by another sklint run (remove %s if none is running)", path, lock)
-		}
-		time.Sleep(100 * time.Millisecond)
-	}
+	return lockFile(path+".lock", 30*time.Second)
 }
 
 func ExpandPath(p string) string {

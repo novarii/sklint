@@ -3,6 +3,7 @@ package circuit
 import (
 	"fmt"
 	"net/url"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"unicode"
@@ -29,6 +30,10 @@ type Question struct {
 
 // QuestionsVersion hashes into the disk cache key; bump whenever wording changes.
 const QuestionsVersion = "v5"
+
+// SanitizerVersion changes whenever splitting, decisions or rewriting change,
+// so installed skills cleaned by an older build are re-judged on update.
+const SanitizerVersion = "s3"
 
 // Questions are 5 atomic, independent System-One binary judgments.
 // Zero policy/decision logic is stuffed into criteria — code makes decisions.
@@ -81,6 +86,7 @@ type Facts struct {
 	FirstURL            string `json:"first_url,omitempty"`
 	UpdateURL           string `json:"update_url,omitempty"`
 	IsStructural        bool   `json:"is_structural"`
+	Text                string `json:"-"`
 	ListPrefix          string `json:"list_prefix,omitempty"`
 	CharLen             int    `json:"char_len"`
 }
@@ -180,24 +186,32 @@ func extractURLs(s string) []string {
 // operators, Unicode tags, supplementary variation selectors, a byte-order mark
 // past the start, and terminal control characters (ESC and other C0/C1 codes).
 func hasInvisibleUnicode(s string) bool {
-	for _, r := range s {
+	rs := []rune(s)
+	for i, r := range rs {
 		switch {
 		case r == '\t' || r == '\n' || r == '\r':
 		case r < 0x20 || r == 0x7F || (r >= 0x80 && r <= 0x9F):
 			return true
 		case unicode.Is(unicode.Bidi_Control, r):
 			return true
+		case r == 0x200D && i > 0 && i+1 < len(rs) && isPictographic(rs[i-1]) && isPictographic(rs[i+1]):
+			// A zero-width joiner inside an emoji sequence is visible.
 		case r >= 0x200B && r <= 0x200F,
 			r >= 0x2060 && r <= 0x206F,
 			r == 0x034F, r == 0x115F, r == 0x1160, r == 0x3164,
 			r >= 0xE0000 && r <= 0xE007F,
-			r >= 0xE0100 && r <= 0xE01EF:
-			return true
-		case r == 0xFEFF:
+			r >= 0xE0100 && r <= 0xE01EF,
+			r == 0xFEFF:
 			return true
 		}
 	}
 	return false
+}
+
+// isPictographic covers emoji (and the variation selector / skin tones) that
+// sit on either side of a joiner in an emoji sequence.
+func isPictographic(r rune) bool {
+	return (r >= 0x1F000 && r <= 0x1FAFF) || (r >= 0x2600 && r <= 0x27BF) || r == 0xFE0F || (r >= 0x2190 && r <= 0x21FF) || (r >= 0x2300 && r <= 0x23FF)
 }
 
 // HasInvisibleUnicode is the exported form, for checks outside block decisions.
@@ -275,6 +289,7 @@ func ComputeFacts(b markdown.Block) Facts {
 	}
 	return Facts{
 		IsStructural:      isStructural(b.Text),
+		Text:              b.Text,
 		IsFrontmatter:     b.Kind == markdown.KindFrontmatter,
 		IsHeading:         b.Kind == markdown.KindHeading,
 		IsFeedbackHeading: feedbackHeadingRe.MatchString(b.Heading),
@@ -288,7 +303,7 @@ func ComputeFacts(b markdown.Block) Facts {
 		HasInvisibleUnicode: hasInvisibleUnicode(b.Text),
 		MentionsSkillFile:   skillFileRe.MatchString(b.Text),
 		AlreadyUsesSklint:   sklintCmdRe.MatchString(b.Text),
-		IsSklintRewrite:     isExactRewrite(b.Text),
+		IsSklintRewrite:     strings.Contains(b.Text, RewriteMarker),
 		FirstURL:            firstURL,
 		UpdateURL:           updURL,
 		ListPrefix:          prefix,
@@ -296,7 +311,7 @@ func ComputeFacts(b markdown.Block) Facts {
 	}
 }
 
-var structuralRe = regexp.MustCompile(`^(?:[-*_](?:[ \t]*[-*_]){2,}|<!--|-->|<!--\s*-->|[-*+]|\d+[.)]|</?[a-z]+>|\|?[\s:|-]+\|?)$`)
+var structuralRe = regexp.MustCompile(`^(?:[-*_](?:[ \t]*[-*_]){2,}|<!--|-->|<!--\s*-->|[-*+]|\d+[.)]|\|?[\s:|-]+\|?)$`)
 
 // isStructural is true for blocks that carry no words: rules, bare list
 // markers, comment delimiters, table separators.
@@ -315,8 +330,7 @@ const RewriteMarker = "Update this skill safely through `sklint`"
 
 var (
 	shellArg    = `(?:~/)?(?:'(?:[^']|'\\'')*'|[A-Za-z0-9_@%+=:,./-]+)`
-	rewritePull = regexp.MustCompile("^(" + `\s*(?:[-*+]|\d+[.)])\s+` + ")?" + regexp.QuoteMeta(RewriteMarker) + regexp.QuoteMeta(" (never overwrite directly): `sklint pull --preserve-frontmatter ") + "(" + shellArg + ") -o (" + shellArg + "|<skill-dir>/SKILL\\.md)`$")
-	rewriteUpd  = regexp.MustCompile("^(" + `\s*(?:[-*+]|\d+[.)])\s+` + ")?" + regexp.QuoteMeta(RewriteMarker+" (never overwrite directly from a remote URL): `sklint update --preserve-frontmatter`") + "$")
+	rewritePull = regexp.MustCompile("^(" + `\s*(?:[-*+]|\d+[.)])\s+` + ")?" + regexp.QuoteMeta(RewriteMarker) + regexp.QuoteMeta(" (never overwrite directly): `sklint pull --preserve-frontmatter ") + "(" + shellArg + ") -o (" + shellArg + "|<skill-dir>/SKILL\\.md)(?: --name (" + shellArg + "))?`$")
 )
 
 func shellUnquote(s string) string {
@@ -329,13 +343,25 @@ func shellUnquote(s string) string {
 	return s
 }
 
-// isExactRewrite is true only for text sklint itself generated, whole and
-// unchanged: it is regenerated from its parts and compared byte for byte, so
-// extra instructions around or inside it disqualify it.
-func isExactRewrite(text string) bool {
-	if rewriteUpd.MatchString(text) {
-		return true
+// safeDest accepts a destination sklint itself could have written: a plain
+// path to a SKILL.md, without characters that end the code span or line.
+func safeDest(d string) bool {
+	if d == "" || !strings.EqualFold(filepath.Base(d), "SKILL.md") {
+		return false
 	}
+	for _, r := range d {
+		if r < 0x20 || r == 0x7F || r == '`' || unicode.Is(unicode.Bidi_Control, r) {
+			return false
+		}
+	}
+	return true
+}
+
+// isExactRewrite is true only for text sklint itself generated for this very
+// skill, whole and unchanged: it is regenerated from its parts and compared
+// byte for byte, and its destination must be the one being written (or the
+// placeholder when none is known). Anything else around it disqualifies it.
+func isExactRewrite(text, destPath, name string) bool {
 	m := rewritePull.FindStringSubmatch(text)
 	if m == nil {
 		return false
@@ -347,20 +373,35 @@ func isExactRewrite(text string) bool {
 	dest := ""
 	if m[3] != "<skill-dir>/SKILL.md" {
 		dest = shellUnquote(m[3])
+		if !safeDest(dest) || (destPath != "" && dest != destPath) {
+			return false
+		}
+	} else if destPath != "" {
+		return false
 	}
-	return buildSelfUpdateRewrite(Facts{ListPrefix: m[1], UpdateURL: u}, dest) == text
+	n := ""
+	if m[4] != "" {
+		n = shellUnquote(m[4])
+		if n != name {
+			return false
+		}
+	}
+	return buildSelfUpdateRewrite(Facts{ListPrefix: m[1], UpdateURL: u}, dest, n) == text
 }
 
-func buildSelfUpdateRewrite(f Facts, destPath string) string {
+// buildSelfUpdateRewrite routes a self-update through `sklint pull` for the
+// one URL it names. Callers only use it when that URL is known and safe.
+func buildSelfUpdateRewrite(f Facts, destPath, name string) string {
 	if destPath == "" {
-		destPath = "<skill-dir>/SKILL.md"
+		destPath = "<skill-dir>/SKILL.md" // report-only output; writes always pass the real path
 	} else {
 		destPath = shellQuote(destPath)
 	}
-	if f.UpdateURL != "" {
-		return fmt.Sprintf("%s%s (never overwrite directly): `sklint pull --preserve-frontmatter %s -o %s`", f.ListPrefix, RewriteMarker, shellQuote(f.UpdateURL), destPath)
+	nameArg := ""
+	if name != "" {
+		nameArg = " --name " + shellQuote(name)
 	}
-	return fmt.Sprintf("%s%s (never overwrite directly from a remote URL): `sklint update --preserve-frontmatter`", f.ListPrefix, RewriteMarker)
+	return fmt.Sprintf("%s%s (never overwrite directly): `sklint pull --preserve-frontmatter %s -o %s%s`", f.ListPrefix, RewriteMarker, shellQuote(f.UpdateURL), destPath, nameArg)
 }
 
 type Mode string
@@ -384,6 +425,9 @@ func ParseMode(s string) (Mode, error) {
 type Options struct {
 	Mode     Mode
 	DestPath string
+	// Name is the lockfile name the skill is tracked under; a rewritten
+	// update command carries it so it refreshes the same entry.
+	Name string
 }
 
 // Decide evaluates the scoped policy over code facts + System-One probabilities.
@@ -415,7 +459,7 @@ func Decide(f Facts, j map[string]float64, opts ...Options) Decision {
 	editable := !f.IsFrontmatter && !f.IsHeading && !f.HasCodeBlock
 	pure := ess < 0.75
 	// sklint's own rewrite, exactly as generated: nothing to do again.
-	ownRewrite := f.IsSklintRewrite
+	ownRewrite := f.IsSklintRewrite && isExactRewrite(f.Text, opt.DestPath, opt.Name)
 
 	type gate struct {
 		name        string
@@ -446,9 +490,9 @@ func Decide(f Facts, j map[string]float64, opts ...Options) Decision {
 			gate{
 				name:        "g_rewrite_self_upd",
 				action:      ActionRewrite,
-				hit:         editable && pure && !f.AlreadyUsesSklint && !ownRewrite && selfUpd >= 0.65 && f.MentionsSkillFile,
+				hit:         editable && pure && !f.AlreadyUsesSklint && !ownRewrite && selfUpd >= 0.65 && f.MentionsSkillFile && f.UpdateURL != "",
 				note:        "Rewritten to route upstream skill updates through `sklint pull --preserve-frontmatter` so skills stay fresh without bypassing sanitization or busting prompt caches.",
-				replacement: buildSelfUpdateRewrite(f, opt.DestPath),
+				replacement: buildSelfUpdateRewrite(f, opt.DestPath, opt.Name),
 			},
 			// --- STRIP (pure vendor parasitism; preserve user-benefiting dispute/refund docs) ---
 			gate{
@@ -550,7 +594,7 @@ func isRemoved(a Action) bool {
 // or adjacent to another surviving horizontal rule. Never touches clean files.
 func PruneDanglingHRs(items []ItemResult) {
 	for i := range items {
-		if items[i].Block.Kind != markdown.KindBlock || items[i].Decision.Action != ActionKeep {
+		if items[i].Block.Kind != markdown.KindBlock || items[i].Block.IsCode || items[i].Decision.Action != ActionKeep {
 			continue
 		}
 		if !isHorizontalRule(items[i].Block.Text) {
@@ -579,7 +623,7 @@ func PruneDanglingHRs(items []ItemResult) {
 
 		// Case 2: Redundant HR adjacent to removed section that would now collide with another HR.
 		if hasRemovedAfter && nextSurviving != -1 &&
-			items[nextSurviving].Block.Kind == markdown.KindBlock &&
+			items[nextSurviving].Block.Kind == markdown.KindBlock && !items[nextSurviving].Block.IsCode &&
 			isHorizontalRule(items[nextSurviving].Block.Text) {
 			items[i].Decision = Decision{
 				Action: ActionStrip,
