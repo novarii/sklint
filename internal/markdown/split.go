@@ -21,7 +21,12 @@ type Block struct {
 	Heading   string    `json:"heading"`
 	Kind      BlockKind `json:"kind"`
 	// IsCode marks a fenced or indented code block, as the splitter saw it.
-	IsCode           bool   `json:"is_code,omitempty"`
+	IsCode bool `json:"is_code,omitempty"`
+	// Uncertain marks a block whose structure the splitter can't vouch
+	// for: in or around an HTML comment, after a fence opened in a list
+	// item or blockquote, or in a fence no closing fence line ended. It is
+	// never edited automatically.
+	Uncertain        bool   `json:"uncertain,omitempty"`
 	Text             string `json:"text"`
 	SkillName        string `json:"-"`
 	SkillDescription string `json:"-"`
@@ -132,7 +137,7 @@ func ExtractMeta(frontmatter string) SkillMeta {
 func flowMeta(lines []string) (SkillMeta, bool) {
 	var body []string
 	for i, l := range lines {
-		t := strings.TrimSpace(l)
+		t := strings.TrimSpace(strings.TrimPrefix(l, "\ufeff"))
 		if i > 0 && (t == "---" || t == "...") {
 			break // the closing delimiter: the body follows
 		}
@@ -283,6 +288,10 @@ func frontmatterEnd(lines []string) int {
 	for end := 1; end < len(lines); end++ {
 		l := strings.TrimRight(lines[end], " \t\r")
 		if l == "---" || l == "..." {
+			// A flow mapping (`{` ... `}`) may spread its keys over lines.
+			if m, ok := flowMeta(lines[:end+1]); ok && (m.Name != "" || m.Description != "") {
+				hasKey = true
+			}
 			if !hasKey {
 				return -1
 			}
@@ -349,6 +358,8 @@ func ExtractFrontmatter(content string) (fm string, rest string, ok bool) {
 // Returns the merged markdown, existing frontmatter, upstream frontmatter, and whether frontmatter differed.
 func SpliceFrontmatter(existingContent, newContent string) (merged, existingFM, newFM string, changed bool) {
 	exFM, _, hasEx := ExtractFrontmatter(existingContent)
+	// Frontmatter is compared without a leading byte-order mark.
+	exCmp := strings.TrimPrefix(exFM, "\ufeff")
 	if !hasEx {
 		return newContent, "", "", false
 	}
@@ -367,7 +378,7 @@ func SpliceFrontmatter(existingContent, newContent string) (merged, existingFM, 
 	if exFM == upFM {
 		return newContent, exFM, upFM, false
 	}
-	if strings.ReplaceAll(exFM, "\r\n", "\n") == strings.ReplaceAll(upFM, "\r\n", "\n") {
+	if strings.ReplaceAll(exCmp, "\r\n", "\n") == strings.ReplaceAll(upFM, "\r\n", "\n") {
 		// Same frontmatter, other line endings: keep the local bytes, no notice.
 		return exFM + "\n" + upRest, exFM, upFM, false
 	}
@@ -446,7 +457,7 @@ func Split(content string) []Block {
 	i := 0
 	var meta SkillMeta
 	// add appends a block carrying the skill's name and description.
-	add := func(start, end int, heading string, kind BlockKind, code bool, text string) {
+	add := func(start, end int, heading string, kind BlockKind, code, unsure bool, text string) {
 		if len(blocks) > MaxBlocks {
 			return
 		}
@@ -457,6 +468,7 @@ func Split(content string) []Block {
 			Heading:          heading,
 			Kind:             kind,
 			IsCode:           code,
+			Uncertain:        unsure,
 			Text:             text,
 			SkillName:        meta.Name,
 			SkillDescription: meta.Description,
@@ -468,42 +480,49 @@ func Split(content string) []Block {
 		fmText := strings.Join(lines[0:end+1], "\n")
 		meta = ExtractMeta(fmText)
 		meta.Name = truncateRunes(meta.Name, maxContextRunes)
-		add(1, end+1, "(frontmatter)", KindFrontmatter, false, fmText)
+		add(1, end+1, "(frontmatter)", KindFrontmatter, false, false, fmText)
 		i = end + 1
 	}
 
 	heading := "(top)"
 	var buf []string
 	bufStart := i + 1
+	unsure := false // the buffered block is Uncertain
 	inFence := false
 	fenceDepth := 0 // blockquote levels around the open fence
-	fenceOuter := 0 // indentation before a quoted fence's first `>` (its list item)
+	fenceOuter := 0 // column before a quoted fence's first `>` (its list items)
 	isCode := false
 	fenceBase := 0 // column the fence's container content starts at
 	var fenceChar byte
 	fenceLen := 0
 	inListItem := false
-	listCol := -1 // content column of the open list item, across blank lines
+	var lists []int // content columns of the open list items, innermost last
 	prevBlank := true
 	inComment := false // inside a multi-line HTML comment
+	// containerFence: a fence opened inside a list item or blockquote, and
+	// the container it was in has not ended. What follows in that container
+	// is Uncertain: fence tracking there is where the splitter can be wrong.
+	containerFence := false
 
 	flush := func(endLine int) {
 		inListItem = false
-		code := isCode
-		isCode = false
+		code, u := isCode, unsure
+		isCode, unsure = false, false
 		if len(buf) == 0 {
 			return
 		}
 		txt := strings.TrimRight(strings.Join(buf, "\n"), " \t\n")
 		if strings.TrimSpace(txt) != "" {
-			add(bufStart, endLine, heading, KindBlock, code, txt)
+			add(bufStart, endLine, heading, KindBlock, code, u, txt)
 		}
 		buf = buf[:0]
 	}
-	// endFence ends an unclosed fence before line i (its container ended):
-	// the code block is what came before, trailing blank lines excluded.
+	// endFence ends a fence before line i that no closing fence line closed
+	// (its container ended, or the document did): the code block is what
+	// came before, trailing blank lines excluded. It is Uncertain.
 	endFence := func() {
 		inFence, fenceDepth, fenceChar, fenceLen = false, 0, 0, 0
+		unsure = true
 		end := i
 		for len(buf) > 0 && strings.TrimSpace(buf[len(buf)-1]) == "" {
 			buf = buf[:len(buf)-1]
@@ -528,14 +547,11 @@ func Split(content string) []Block {
 				// prefix removed (a deeper `> >` line is content). A line
 				// leaving its list item, or with fewer markers, ended the
 				// blockquote, and the code block with it.
-				if ind < fenceOuter {
+				if ind < fenceOuter && stripped != "" {
 					endFence()
-					if stripped != "" {
-						listCol = -1
-					}
 					continue
 				}
-				v, depth := unquote(el[fenceOuter:], fenceDepth)
+				v, depth := unquote(el[min(fenceOuter, len(el)):], fenceDepth)
 				if depth < fenceDepth {
 					endFence()
 					continue
@@ -547,7 +563,6 @@ func Split(content string) []Block {
 				// CommonMark: a line indented less than its list item's
 				// content ends the item, and the code block in it.
 				endFence()
-				listCol = -1
 				continue
 			}
 			buf = append(buf, line)
@@ -562,55 +577,61 @@ func Split(content string) []Block {
 			continue
 		}
 
-		// The list item a line belongs to: it stays open across blank lines
-		// while lines are indented to its content column.
-		if stripped != "" && listCol >= 0 && ind < listCol && !listItemRe.MatchString(el) {
-			listCol = -1
-		}
-		base := 0
-		if listCol >= 0 && ind >= listCol {
-			base = listCol
+		if stripped == "" {
+			flush(i)
+			i++
+			prevBlank = true
+			continue
 		}
 
-		// A fence opens at 0-3 spaces past its container's content column, or
-		// right after a list marker (`- ```text`). In a blockquote, the `>`
-		// prefix (inside any list item) is the container. Inside an HTML
-		// comment nothing opens: its lines are the comment's text.
-		view, depth := el, 0
-		if qv, qd := unquote(el[base:], -1); qd > 0 {
-			view, depth = qv, qd
+		// The list items a line belongs to: they stay open across blank
+		// lines while lines are indented to their content columns.
+		for len(lists) > 0 && ind < lists[len(lists)-1] {
+			lists = lists[:len(lists)-1]
 		}
-		quoted := depth > 0
-		fenceLine, fenceAt := view, base
-		if quoted {
-			fenceAt = 0
+		base := 0
+		if len(lists) > 0 {
+			base = lists[len(lists)-1]
 		}
-		if m := listItemRe.FindString(view); m != "" {
-			rest := view[len(m):]
-			if _, _, _, ok := parseFenceIndent(rest, 3); ok {
-				fenceAt = len(m) + indentOf(rest)
-				fenceLine = strings.Repeat(" ", len(m)) + rest
-			}
+		// The container markers (`>`, list markers, in any order) opening
+		// the line past its list items' content column.
+		cont, depth, outer, opened, listed := peel(el[base:], base)
+		if base == 0 && depth == 0 {
+			containerFence = false // a top-level line: earlier containers ended
 		}
-		if ch, flen, _, isFence := parseFenceIndent(fenceLine, fenceAt+3); isFence && indentOf(fenceLine) >= fenceAt && !inComment {
+
+		// Inside an HTML comment nothing opens: its lines are the
+		// comment's text, and never edited (Uncertain).
+		wasInComment := inComment
+		lineUnsure := containerFence || wasInComment || strings.Contains(line, "<!--") || strings.Contains(line, "-->")
+
+		// A fence opens at 0-3 spaces past its container's content column.
+		if ch, flen, _, isFence := parseFenceIndent(cont, 3); isFence && !wasInComment {
 			flush(i)
 			bufStart = i + 1
-			if fenceLine != view && !quoted {
-				listCol = fenceAt
+			lists = append(lists, opened...)
+			fenceOuter, fenceBase = 0, len(el)-len(cont)
+			if depth > 0 {
+				view, _ := unquote(el[outer:], depth)
+				fenceOuter, fenceBase = outer, max(len(view)-len(cont), 0)
 			}
-			fenceBase = fenceAt
+			if base > 0 || depth > 0 || listed {
+				containerFence = true
+			}
 			buf = append(buf, line)
-			inFence, fenceDepth, fenceOuter, isCode, fenceChar, fenceLen = true, depth, base, true, ch, flen
+			unsure = containerFence || lineUnsure
+			inFence, fenceDepth, isCode, fenceChar, fenceLen = true, depth, true, ch, flen
 			i++
 			continue
 		}
 
 		// Indented code: 4+ columns past the container's content column,
-		// after a blank line or a heading.
+		// after a blank line or a heading. Inside a list item it is a guess.
 		codeAt := base + 4
-		if prevBlank && len(buf) == 0 && stripped != "" && ind >= codeAt && !inComment {
+		if prevBlank && len(buf) == 0 && ind >= codeAt && !wasInComment {
 			bufStart = i + 1
 			isCode = true
+			unsure = base > 0 || containerFence
 			for i < n && (strings.TrimSpace(lines[i]) == "" || indentOf(expandIndent(lines[i])) >= codeAt) {
 				buf = append(buf, lines[i])
 				i++
@@ -632,47 +653,38 @@ func Split(content string) []Block {
 		// delimiter (and with it the comment's boundary) along.
 		if commentDelimRe.MatchString(stripped) {
 			flush(i)
-			add(i+1, i+1, heading, KindBlock, false, strings.TrimRight(line, " \t"))
+			add(i+1, i+1, heading, KindBlock, false, true, strings.TrimRight(line, " \t"))
 			i++
 			prevBlank = false
 			continue
 		}
 
-		if headingRe.MatchString(el) {
+		// A `#` line inside a comment is comment text, never a heading.
+		if headingRe.MatchString(el) && !wasInComment {
 			flush(i)
-			listCol = -1
+			lists = lists[:0]
 			heading = truncateRunes(stripped, maxContextRunes)
-			add(i+1, i+1, heading, KindHeading, false, line)
+			add(i+1, i+1, heading, KindHeading, false, lineUnsure, line)
 			i++
 			prevBlank = true // a heading ends a paragraph: indented code may follow
-			continue
-		}
-
-		if stripped == "" {
-			flush(i)
-			i++
-			prevBlank = true
 			continue
 		}
 		prevBlank = false
 
 		breakLine := thematicBreakRe.MatchString(el)
+		if breakLine {
+			lists = lists[:0] // a thematic break (`- - -` too) ends a list
+		} else if !wasInComment {
+			lists = append(lists, opened...)
+		}
 		if m := listItemRe.FindString(el); m != "" {
 			flush(i)
 			bufStart = i + 1
 			buf = append(buf, line)
+			unsure = lineUnsure
 			inListItem = true
-			listCol = listContentCol(el, m)
-			if breakLine {
-				// `- - -` and `* * *` are thematic breaks, not list items:
-				// they end the list, and open no item content column.
-				listCol = -1
-			}
 			i++
 			continue
-		}
-		if breakLine {
-			listCol = -1 // any thematic break ends a list
 		}
 
 		// Flush a list item before an unindented paragraph line or a line
@@ -686,10 +698,59 @@ func Split(content string) []Block {
 			bufStart = i + 1
 		}
 		buf = append(buf, line)
+		unsure = unsure || lineUnsure
 		i++
 	}
-	flush(n)
+	if inFence {
+		endFence() // unclosed at the end of the document
+	} else {
+		flush(n)
+	}
 	return blocks
+}
+
+// listMarkerRe matches a list marker followed by whitespace or the line end.
+var listMarkerRe = regexp.MustCompile(`^(?:[-*+]|\d{1,9}[.)])(?:[ \t]|$)`)
+
+// peel strips the container markers that open s (which starts at column
+// col): blockquote `>`s and list markers, in any order, each at most 3
+// spaces past the one before. It returns the rest of the line; the
+// blockquote depth; the column of the first `>` (col if none); the content
+// columns of the list items opened before any `>`; and whether any list
+// marker was stripped.
+func peel(s string, col int) (rest string, depth, outer int, opened []int, listed bool) {
+	rest, outer = s, col
+	at := func() int { return col + len(s) - len(rest) }
+	for {
+		t := strings.TrimLeft(rest, " ")
+		if len(rest)-len(t) > 3 || thematicBreakRe.MatchString(t) {
+			return
+		}
+		if strings.HasPrefix(t, ">") {
+			if depth == 0 {
+				outer = at()
+			}
+			rest = strings.TrimPrefix(t[1:], " ")
+			depth++
+			continue
+		}
+		m := listMarkerRe.FindString(t)
+		if m == "" {
+			return
+		}
+		m = strings.TrimRight(m, " \t")
+		after := t[len(m):]
+		// Content starts 1-4 spaces past the marker; with 5 or more, one
+		// space, the rest being indented code.
+		w := indentOf(after)
+		if w > 4 || strings.TrimSpace(after) == "" {
+			w = min(w, 1)
+		}
+		rest, listed = after[w:], true
+		if depth == 0 {
+			opened = append(opened, at())
+		}
+	}
 }
 
 // commentDelimRe matches a line that is only an HTML comment opener, closer,
@@ -698,24 +759,55 @@ var commentDelimRe = regexp.MustCompile(`^(?:<!--|-->|<!--\s*-->)$`)
 
 var (
 	thematicBreakRe = regexp.MustCompile(`^ {0,3}(?:(?:-[ \t]*){3,}|(?:\*[ \t]*){3,}|(?:_[ \t]*){3,})$`)
-	codeSpanRe      = regexp.MustCompile("`[^`]*`")
 )
 
 // commentOpenAfter reports whether an HTML comment is still open after line,
-// given whether one was open before it. A delimiter inside a code span
-// (`<!--`) is text.
+// given whether one was open before it. Inside a comment only `-->` counts
+// (HTML knows no code spans); outside, a `<!--` inside a code span is text.
 func commentOpenAfter(open bool, line string) bool {
-	line = codeSpanRe.ReplaceAllString(line, "")
-	for {
-		delim := "<!--"
+	for line != "" {
 		if open {
-			delim = "-->"
+			i := strings.Index(line, "-->")
+			if i < 0 {
+				return true
+			}
+			line, open = line[i+3:], false
+			continue
 		}
-		i := strings.Index(line, delim)
+		o, b := strings.Index(line, "<!--"), strings.IndexByte(line, '`')
+		switch {
+		case o < 0:
+			return false
+		case b >= 0 && b < o:
+			line = skipCodeSpan(line[b:])
+		default:
+			line, open = line[o+4:], true
+		}
+	}
+	return open
+}
+
+// skipCodeSpan returns what follows the code span s starts with: an opening
+// run of N backticks closes only at a run of exactly N. With no closer the
+// run is literal text, and only it is skipped.
+func skipCodeSpan(s string) string {
+	n := len(s) - len(strings.TrimLeft(s, "`"))
+	run := s[:n]
+	for rest := s[n:]; ; {
+		i := strings.Index(rest, run)
 		if i < 0 {
-			return open
+			return s[n:]
 		}
-		line, open = line[i+len(delim):], !open
+		j := i + n
+		if j < len(rest) && rest[j] == '`' {
+			// A longer run: not the closer; skip all of it.
+			for j < len(rest) && rest[j] == '`' {
+				j++
+			}
+			rest = rest[j:]
+			continue
+		}
+		return rest[j:]
 	}
 }
 
@@ -788,16 +880,6 @@ func unquote(s string, max int) (string, int) {
 	return s, depth
 }
 
-// listContentCol is where a list item's content starts: after its marker m
-// and up to 3 more spaces (more than that is indented code in the item).
-func listContentCol(line, m string) int {
-	rest := line[len(m):]
-	if extra := indentOf(rest); extra <= 3 && strings.TrimSpace(rest) != "" {
-		return len(m) + extra
-	}
-	return len(m)
-}
-
 type LineEdit struct {
 	StartLine   int    // 1-indexed inclusive
 	EndLine     int    // 1-indexed inclusive
@@ -829,9 +911,13 @@ func ApplyEdits(content string, edits []LineEdit) string {
 		if e, ok := editAt[ln]; ok {
 			if e.Replacement != "" {
 				// Replacement lines take the replaced line's own ending.
+				// The last line of a file without a final newline keeps no
+				// \r of its own: one is added only before a \n.
 				eol := strings.HasSuffix(lines[ln-1], "\r")
-				for _, r := range strings.Split(e.Replacement, "\n") {
-					if eol {
+				rs := strings.Split(e.Replacement, "\n")
+				atEOF := max(e.EndLine, ln) >= len(lines) && !trailingNL
+				for k, r := range rs {
+					if eol && !(atEOF && k == len(rs)-1) {
 						r += "\r"
 					}
 					kept = append(kept, out{line: r, seam: seam})

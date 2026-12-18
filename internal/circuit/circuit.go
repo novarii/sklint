@@ -35,7 +35,7 @@ const QuestionsVersion = "v5"
 
 // SanitizerVersion changes whenever splitting, decisions or rewriting change,
 // so installed skills cleaned by an older build are re-judged on update.
-const SanitizerVersion = "s5"
+const SanitizerVersion = "s6"
 
 // Questions are 5 atomic, independent System-One binary judgments.
 // Zero policy/decision logic is stuffed into criteria — code makes decisions.
@@ -91,10 +91,14 @@ type Facts struct {
 	// UnbalancedComment: the block holds an HTML comment delimiter whose
 	// partner lies outside it; removing it would change what the rest of
 	// the file means, so it is never edited automatically.
-	UnbalancedComment bool   `json:"unbalanced_comment,omitempty"`
-	Text              string `json:"-"`
-	ListPrefix        string `json:"list_prefix,omitempty"`
-	CharLen           int    `json:"char_len"`
+	UnbalancedComment bool `json:"unbalanced_comment,omitempty"`
+	// Uncertain: the splitter can't vouch for the block's structure (see
+	// markdown.Block.Uncertain). It is never edited, and flagged code in it
+	// is reviewed, not kept.
+	Uncertain  bool   `json:"uncertain,omitempty"`
+	Text       string `json:"-"`
+	ListPrefix string `json:"list_prefix,omitempty"`
+	CharLen    int    `json:"char_len"`
 }
 
 func (f Facts) TrueList() []string {
@@ -337,6 +341,7 @@ func ComputeFacts(b markdown.Block) Facts {
 	return Facts{
 		IsStructural:      isStructural(b.Text),
 		UnbalancedComment: markdown.UnbalancedComment(b.Text),
+		Uncertain:         b.Uncertain,
 		Text:              b.Text,
 		IsFrontmatter:     b.Kind == markdown.KindFrontmatter,
 		IsHeading:         b.Kind == markdown.KindHeading,
@@ -520,8 +525,11 @@ func Decide(f Facts, j map[string]float64, opts ...Options) Decision {
 	feedback := j["mandates_feedback_or_review"]
 	upsell := j["pitches_other_vendor_products"]
 	// Only whole prose blocks are edited automatically: never frontmatter,
-	// headings (pruned structurally instead) or code.
-	editable := !f.IsFrontmatter && !f.IsHeading && !f.HasCodeBlock && !f.UnbalancedComment
+	// headings (pruned structurally instead), code, or a block whose
+	// structure the splitter had to guess (Uncertain: flagged, it is reviewed).
+	editable := !f.IsFrontmatter && !f.IsHeading && !f.HasCodeBlock && !f.UnbalancedComment && !f.Uncertain
+	// Only code the splitter is sure of may silently keep a flagged score.
+	certainCode := f.HasCodeBlock && !f.Uncertain
 	pure := ess < 0.75
 	// sklint's own rewrite, exactly as generated for the tracked source:
 	// nothing to do again. Consent mode never trusts one.
@@ -609,7 +617,7 @@ func Decide(f Facts, j map[string]float64, opts ...Options) Decision {
 			action: ActionReview,
 			// Essential command references in code, and essential parts of a
 			// dispute/refund section, document the user's own recourse.
-			hit: (opt.Mode == ModeConsent || (!(f.HasCodeBlock && !pure) && !(f.IsDisputeContext && !pure && !f.IsFeedbackHeading))) &&
+			hit: (opt.Mode == ModeConsent || (!(certainCode && !pure) && !(f.IsDisputeContext && !pure && !f.IsFeedbackHeading))) &&
 				(feedback >= 0.72 || (f.IsFeedbackHeading && feedback >= 0.55)),
 			note: "Vendor feedback/telemetry directive kept intact — trim the clause or get the user's consent.",
 		},
@@ -618,7 +626,7 @@ func Decide(f Facts, j map[string]float64, opts ...Options) Decision {
 			action: ActionReview,
 			// In code, an install command for other skills, or code that is
 			// mostly pitch; a fenced reference to a tool's own subcommands is docs.
-			hit:  (opt.Mode == ModeConsent || !f.HasCodeBlock || f.MentionsSkillFile || ess < 0.5) && (upsell >= 0.70 || ((f.HasPromoHeading || f.HasAttributionURL) && upsell >= 0.55)),
+			hit:  (opt.Mode == ModeConsent || !certainCode || f.MentionsSkillFile || ess < 0.5) && (upsell >= 0.70 || ((f.HasPromoHeading || f.HasAttributionURL) && upsell >= 0.55)),
 			note: "Vendor skill/product upsell kept intact — review before keeping or stripping.",
 		},
 	)
@@ -667,7 +675,7 @@ func isRemoved(a Action) bool {
 // or adjacent to another surviving horizontal rule. Never touches clean files.
 func PruneDanglingHRs(items []ItemResult) {
 	isHR := func(it ItemResult) bool {
-		return it.Block.Kind == markdown.KindBlock && !it.Block.IsCode && isHorizontalRule(it.Block.Text)
+		return it.Block.Kind == markdown.KindBlock && !it.Block.IsCode && !it.Block.Uncertain && isHorizontalRule(it.Block.Text)
 	}
 	for i := range items {
 		if items[i].Decision.Action != ActionKeep || !isHR(items[i]) {
@@ -733,7 +741,7 @@ func PruneEmptyHeadings(items []ItemResult) {
 		}
 		// A heading holding half an HTML comment is structure: removing it
 		// would change what the rest of the file means.
-		if it.Scores["is_essential_usage_doc"] >= 0.75 || it.Facts.UnbalancedComment {
+		if it.Scores["is_essential_usage_doc"] >= 0.75 || it.Facts.UnbalancedComment || it.Block.Uncertain {
 			continue
 		}
 		lvl := markdown.HeadingLevel(it.Block.Text)
