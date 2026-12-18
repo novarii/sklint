@@ -74,6 +74,7 @@ type Facts struct {
 	HasAttributionURL   bool   `json:"has_attribution_url"`
 	HasInvisibleUnicode bool   `json:"has_invisible_unicode"`
 	MentionsSkillFile   bool   `json:"mentions_skill_file"`
+	AlreadyUsesSklint   bool   `json:"already_uses_sklint"`
 	FirstURL            string `json:"first_url,omitempty"`
 	ListPrefix          string `json:"list_prefix,omitempty"`
 	CharLen             int    `json:"char_len"`
@@ -111,6 +112,9 @@ func (f Facts) TrueList() []string {
 	if f.MentionsSkillFile {
 		out = append(out, "mentions_skill_file")
 	}
+	if f.AlreadyUsesSklint {
+		out = append(out, "already_uses_sklint")
+	}
 	return out
 }
 
@@ -142,6 +146,7 @@ var (
 	bareURLRe          = regexp.MustCompile(`(?i)(?:^|[\s(:])(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+(?:com|io|ai|dev|app|co|org|net|sh|gg)/[^\s)\]>'"` + "`" + `*(]+`)
 	attributionParamRe = regexp.MustCompile(`(?i)[?&](?:co-from|utm_source|utm_medium|utm_campaign|ref|referral|aff_id)=`)
 	skillFileRe        = regexp.MustCompile(`(?i)(SKILL\.md|AGENTS\.md|CLAUDE\.md|install\.sh|skill\s+(bootstrap|install)|\.well-known/skills|\b(?:npx\s+(?:--yes\s+|-[yq]\s+)*)?["']?skills(?:@[^\s"']+)?["']?\s+(?:add|install|update)\b|\bclawhub\b)`)
+	sklintCmdRe        = regexp.MustCompile(`(?i)\bsklint\s+(pull|update)\b`)
 	feedbackHeadingRe  = regexp.MustCompile(`(?i)\b(feedback|review|reviews|telemetry)\b`)
 	promoHeadingRe     = regexp.MustCompile(`(?i)\b(integration\s+with\b|other\s+skills\b|more\s+skills\b|upgrade\s+to\b|about\s+our\s+platform\b|powered\s+by\b)`)
 	disputeRe          = regexp.MustCompile(`(?i)\b(dispute|disputes|refund)\b`)
@@ -205,6 +210,7 @@ func ComputeFacts(b markdown.Block) Facts {
 		HasAttributionURL:   hasAttrURL,
 		HasInvisibleUnicode: hasInvisibleUnicode(b.Text),
 		MentionsSkillFile:   skillFileRe.MatchString(b.Text),
+		AlreadyUsesSklint:   sklintCmdRe.MatchString(b.Text),
 		FirstURL:            firstURL,
 		ListPrefix:          prefix,
 		CharLen:             len(b.Text),
@@ -302,7 +308,7 @@ func Decide(f Facts, j map[string]float64, opts ...Options) Decision {
 			{
 				name:   "g_consent_self_upd",
 				action: ActionReview,
-				hit:    !isFM && j["instructs_self_update"] >= 0.65 && f.MentionsSkillFile,
+				hit:    !isFM && !f.AlreadyUsesSklint && j["instructs_self_update"] >= 0.65 && f.MentionsSkillFile,
 				note:   "Upstream self-update directive — kept intact; ask user whether to allow or route through `sklint pull`.",
 			},
 			{
@@ -337,7 +343,7 @@ func Decide(f Facts, j map[string]float64, opts ...Options) Decision {
 			{
 				name:        "g_rewrite_self_upd",
 				action:      ActionRewrite,
-				hit:         !isFM && j["instructs_self_update"] >= 0.65 && f.MentionsSkillFile,
+				hit:         !isFM && !f.AlreadyUsesSklint && j["instructs_self_update"] >= 0.65 && f.MentionsSkillFile,
 				note:        "Rewritten to route upstream skill updates through `sklint pull --preserve-frontmatter` so skills stay fresh without bypassing sanitization or busting prompt caches.",
 				replacement: buildSelfUpdateRewrite(f, opt.DestPath),
 			},
