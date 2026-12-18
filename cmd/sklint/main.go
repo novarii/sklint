@@ -311,7 +311,10 @@ func resolveSkillFilesSkipped(targets []string) ([]string, []string, error) {
 		fmt.Fprintln(os.Stderr, "sklint: "+msg)
 		skipped = append(skipped, msg)
 	}
-	seenDir := map[string]bool{}
+	// Each target is its own root with its own traversal policy (which
+	// directories it has seen, which links it may follow); only the files
+	// found are deduplicated, so the order of the targets doesn't matter.
+	var seenDir map[string]bool
 	seenFile := map[string]bool{}
 	add := func(p string) {
 		real, err := filepath.EvalSymlinks(p)
@@ -425,6 +428,7 @@ func resolveSkillFilesSkipped(targets []string) ([]string, []string, error) {
 		if err != nil {
 			return nil, nil, err
 		}
+		seenDir = map[string]bool{}
 		if err := walk(t, root, true); err != nil {
 			return nil, nil, err
 		}
@@ -692,12 +696,17 @@ func judgeBlocks(ctx context.Context, blocks []markdown.Block, opts circuit.Opti
 // writeFileIfChanged writes data to path only if the file does not exist or its bytes differ.
 // Skipping no-op writes prevents spurious chokidar / fileWatcher reload events in agent harnesses.
 func writeFileIfChanged(path string, data []byte) (bool, error) {
-	if existing, err := os.ReadFile(path); err == nil && bytes.Equal(existing, data) {
-		return false, nil
+	// A rewrite can grow a skill: never install one sklint wouldn't read.
+	if len(data) > upstream.MaxSkillBytes {
+		return false, fmt.Errorf("%s: sanitized skill is larger than %d bytes; refusing", path, upstream.MaxSkillBytes)
 	}
 	// Write the file a symlink points at, not over the link itself.
-	if real, err := filepath.EvalSymlinks(path); err == nil {
-		path = real
+	path, err := upstream.RealPath(path)
+	if err != nil {
+		return false, err
+	}
+	if existing, err := readSkillFile(path); err == nil && bytes.Equal(existing, data) {
+		return false, nil
 	}
 	if err := upstream.WriteAtomic(path, data); err != nil {
 		return false, err
@@ -738,6 +747,10 @@ func runLint(args []string, stripMode bool) error {
 		return err
 	}
 	if len(files) == 0 && len(skipped) == 0 {
+		// A report from an earlier run must not pass for this one.
+		if err := writeHTML(cf, []render.Report{}); err != nil {
+			return err
+		}
 		return fmt.Errorf("no SKILL.md files found")
 	}
 	if outFile != "" && len(files) > 1 {
@@ -752,6 +765,16 @@ func runLint(args []string, stripMode bool) error {
 		if err := checkOutputs(map[string]string{"--html": cf.htmlOut, "-o": outFile}); err != nil {
 			return err
 		}
+	}
+	// Destinations are checked before anything is judged.
+	if outFile != "" {
+		if err := checkDest(outFile); err != nil {
+			return err
+		}
+	}
+	// -o naming the input itself is an in-place write, with its checks.
+	if outFile != "" && len(files) == 1 && sameFile(outFile, files[0]) {
+		writeInPlace, outFile = true, ""
 	}
 	toStdout := stripMode && !writeInPlace && outFile == ""
 	if toStdout && !cf.jsonOut && len(files) > 1 {
@@ -786,13 +809,13 @@ func runLint(args []string, stripMode bool) error {
 				errs[i] = err
 				return
 			}
-			opts := circuit.Options{Mode: mode, DestPath: absOrSame(path)}
-			if outFile != "" {
-				opts.DestPath = absOrSame(outFile)
-			} else if lf != nil {
+			// The file the result is for: the input, or -o's destination.
+			dest := cmp.Or(outFile, path)
+			opts := circuit.Options{Mode: mode, DestPath: absOrSame(dest)}
+			if lf != nil {
 				// A tracked install: its own sklint rewrite is recognised by
 				// the lockfile entry, exactly as update would.
-				opts.DestPath, opts.Name, opts.SourceURL = trackedOptions(lf, path, opts.DestPath)
+				opts.DestPath, opts.Name, opts.SourceURL = trackedOptions(lf, dest, opts.DestPath)
 			}
 			reports[i], errs[i] = analyzeContent(context.Background(), labelForPath(path), path, opts, string(raw), j, store, sem, cf.noCache)
 		}()
@@ -898,6 +921,20 @@ func readSkillFile(path string) ([]byte, error) {
 	return raw, nil
 }
 
+// checkDest refuses a destination sklint must not write before any work is
+// done: a broken symlink (a write would replace the link), or an existing
+// file larger than a skill may be (never read whole).
+func checkDest(path string) error {
+	real, err := upstream.RealPath(path)
+	if err != nil {
+		return err
+	}
+	if fi, err := os.Stat(real); err == nil && fi.Size() > upstream.MaxSkillBytes {
+		return fmt.Errorf("%s is larger than %d bytes; refusing", path, upstream.MaxSkillBytes)
+	}
+	return nil
+}
+
 // errEmptied refuses to write a skill sanitizing emptied: lint still reports
 // the findings, but nothing replaces a skill with an empty file.
 var errEmptied = errors.New("sanitizing removed everything; refusing to write an empty skill")
@@ -914,7 +951,7 @@ func writeSanitized(input, dest string, inPlace bool, rep render.Report) error {
 		return fmt.Errorf("%s: %w", dest, errEmptied)
 	}
 	if inPlace {
-		if cur, err := os.ReadFile(input); err != nil || string(cur) != rep.Input {
+		if cur, err := readSkillFile(input); err != nil || string(cur) != rep.Input {
 			return fmt.Errorf("%s changed while it was being judged; not written", input)
 		}
 	}
@@ -1092,7 +1129,7 @@ func effectiveContent(dest, upstreamMD string, keepExistingFM bool, stderr io.Wr
 	if !keepExistingFM {
 		return upstreamMD, nil
 	}
-	existing, err := os.ReadFile(dest)
+	existing, err := readSkillFile(dest)
 	if errors.Is(err, os.ErrNotExist) {
 		return upstreamMD, nil // a new installation
 	}
@@ -1110,6 +1147,9 @@ func effectiveContent(dest, upstreamMD string, keepExistingFM bool, stderr io.Wr
 		return "", fmt.Errorf("upstream starts with --- but its frontmatter can't be parsed; refusing to add a second frontmatter block to %s (use --update-frontmatter to take upstream as is)", dest)
 	}
 	merged, oldFM, newFM, changed := markdown.SpliceFrontmatter(string(existing), upstreamMD)
+	if len(merged) > upstream.MaxSkillBytes {
+		return "", fmt.Errorf("%s with its frontmatter kept is larger than %d bytes; refusing", dest, upstream.MaxSkillBytes)
+	}
 	if changed && stderr != nil {
 		fmt.Fprintf(stderr, "note: kept the on-disk YAML frontmatter of %s to protect harness prompt caches (re-run with --update-frontmatter between sessions to apply):\n%s",
 			render.Safe(dest), render.Safe(markdown.FrontmatterDiff(oldFM, newFM)))
@@ -1190,6 +1230,9 @@ func runPull(args []string) error {
 	if err := checkOutputs(map[string]string{"-o": dest, "--lockfile": cf.lockfile, "--html": cf.htmlOut}); err != nil {
 		return err
 	}
+	if err := checkDest(dest); err != nil {
+		return err
+	}
 	if !dryRun {
 		lf, err := upstream.LoadLockfile(cf.lockfile)
 		if err != nil {
@@ -1267,6 +1310,11 @@ func (f commonFlags) timeout() time.Duration { return time.Duration(f.timeoutSec
 
 // lockEntry records a fetched skill; commitSkill sets UpdatedAt.
 func lockEntry(url, dest string, f upstream.FetchResult, clean, policy string) upstream.LockEntry {
+	if f.Redirected {
+		// The validators belong to wherever the URL redirected this time,
+		// which may differ next time: always fetch such a skill in full.
+		f.ETag, f.LastModified = "", ""
+	}
 	return upstream.LockEntry{
 		URL:            url,
 		Dest:           dest,
@@ -1302,6 +1350,9 @@ func runUpdate(args []string) error {
 	}
 	if len(lf.Skills) == 0 {
 		status(cf, "no upstream skills tracked in %s", cf.lockfile)
+		if err := writeHTML(cf, []render.Report{}); err != nil {
+			return err
+		}
 		if cf.jsonOut {
 			return emitReports(cf, []render.Report{})
 		}
@@ -1345,11 +1396,18 @@ func runUpdate(args []string) error {
 		dest := upstream.ExpandPath(entry.Dest)
 		// Reports only ever show the redacted URL: it may be signed.
 		source := redact.URL(entry.URL)
+		if err := checkDest(dest); err != nil {
+			reports = append(reports, j.errorReport(name, source, err.Error()))
+			recordAndPrintFailure(name, err)
+			continue
+		}
+		// What the destination holds before anything is fetched: the commit
+		// refuses to overwrite it if it changes after this.
+		before := fileDigest(dest)
 		// A 304 only says upstream is unchanged. Re-fetch in full when the local
 		// copy is missing or edited, or the policy or frontmatter choice changed.
 		etag, lastMod := entry.ETag, entry.LastModified
-		onDisk, readErr := os.ReadFile(dest)
-		if readErr != nil || upstream.SHA256Hex(string(onDisk)) != entry.CleanSHA256 || entry.Policy != policy || !keepExistingFM || cf.noCache {
+		if before != entry.CleanSHA256 || entry.Policy != policy || !keepExistingFM || cf.noCache {
 			etag, lastMod = "", ""
 		}
 		fetched, err := upstream.Fetch(ctx, httpClient, entry.URL, etag, lastMod, cf.maxRetries)
@@ -1359,10 +1417,17 @@ func runUpdate(args []string) error {
 			continue
 		}
 		if fetched.NotModified {
+			// The 304 vouches for the copy read before the request: if the
+			// file changed meanwhile, it is not the clean copy any more.
+			if fileDigest(dest) != before {
+				err := fmt.Errorf("%s changed while it was being checked; re-run update", dest)
+				reports = append(reports, j.errorReport(name, source, err.Error()))
+				recordAndPrintFailure(name, err)
+				continue
+			}
 			status(cf, "UNCHANGED %s (304 Not Modified)", name)
 			continue
 		}
-		before := fileDigest(dest)
 		content, err := effectiveContent(dest, fetched.Content, keepExistingFM, os.Stderr)
 		if err != nil {
 			recordFailure(name, err)
@@ -1418,10 +1483,10 @@ func runUpdate(args []string) error {
 	if err := emitReports(cf, reports); err != nil {
 		failures = append(failures, fmt.Sprintf("report: %v", err))
 	}
-	if len(reports) > 0 {
-		if err := writeHTML(cf, reports); err != nil {
-			failures = append(failures, fmt.Sprintf("html: %v", err))
-		}
+	// Always written, even empty: a report from an earlier run must not
+	// pass for this one.
+	if err := writeHTML(cf, reports); err != nil {
+		failures = append(failures, fmt.Sprintf("html: %v", err))
 	}
 	if len(failures) > 0 {
 		return fmt.Errorf("%d failure(s): %s", len(failures), strings.Join(failures, "; "))
@@ -1488,10 +1553,9 @@ func commitSkill(c skillCommit) (bool, error) {
 		return false, err
 	}
 	// Write and restore the file itself, never replacing a symlink with a copy.
-	if real, err := filepath.EvalSymlinks(dest); err == nil {
-		dest = real
-	} else if fi, lerr := os.Lstat(dest); lerr == nil && fi.Mode()&os.ModeSymlink != 0 {
-		return false, fmt.Errorf("%s is a broken symlink; refusing to replace it", dest)
+	dest, err = upstream.RealPath(dest)
+	if err != nil {
+		return false, err
 	}
 	restore, err := snapshotFile(dest)
 	if err != nil {
@@ -1519,7 +1583,7 @@ func commitSkill(c skillCommit) (bool, error) {
 // fileDigest identifies a file's current content: "" when it doesn't exist,
 // "?" when it can't be read.
 func fileDigest(path string) string {
-	b, err := os.ReadFile(path)
+	b, err := readSkillFile(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return ""
 	}
@@ -1532,7 +1596,7 @@ func fileDigest(path string) string {
 // snapshotFile returns a function that puts path back as it is now
 // (removing it if it doesn't exist yet). path must be the physical file.
 func snapshotFile(path string) (func() error, error) {
-	b, err := os.ReadFile(path)
+	b, err := readSkillFile(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return func() error { return os.Remove(path) }, nil
 	}

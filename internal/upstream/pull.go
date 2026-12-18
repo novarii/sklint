@@ -42,6 +42,9 @@ type FetchResult struct {
 	ETag         string
 	LastModified string
 	SHA256       string
+	// Redirected: the content came from another URL than the one asked
+	// for. Its validators belong to that URL, which may change next time.
+	Redirected bool
 }
 
 func SHA256Hex(s string) string {
@@ -181,6 +184,7 @@ func Fetch(ctx context.Context, client *http.Client, rawURL, etag, lastMod strin
 				ETag:         resp.Header.Get("ETag"),
 				LastModified: resp.Header.Get("Last-Modified"),
 				SHA256:       SHA256Hex(txt),
+				Redirected:   resp.Request.URL.String() != req.URL.String(),
 			}, nil
 		}
 		lastErr = fmt.Errorf("GET %s -> HTTP %d", redact.URL(rawURL), resp.StatusCode)
@@ -191,22 +195,23 @@ func Fetch(ctx context.Context, client *http.Client, rawURL, etag, lastMod strin
 	return FetchResult{}, lastErr
 }
 
-// resolveLockfile is the real file a lockfile path names: a symlinked
-// lockfile (one kept in a dotfiles repo) is locked, read and replaced where
-// it lives, so the link survives. A broken symlink is refused, never replaced.
-func resolveLockfile(path string) (string, error) {
+// RealPath is the file a write to path must replace: a symlink's target, so
+// the link survives (a lockfile or skill kept in a dotfiles repo), or path
+// itself when nothing exists there yet. A broken symlink is refused: an
+// atomic write would replace the link with a plain file.
+func RealPath(path string) (string, error) {
 	real, err := filepath.EvalSymlinks(path)
 	if err == nil {
 		return real, nil
 	}
 	if fi, lerr := os.Lstat(path); lerr == nil && fi.Mode()&os.ModeSymlink != 0 {
-		return "", fmt.Errorf("lockfile %s is a broken symlink; refusing to replace it", path)
+		return "", fmt.Errorf("%s is a broken symlink; refusing to replace it", path)
 	}
 	return path, nil // doesn't exist yet
 }
 
 func LoadLockfile(path string) (*Lockfile, error) {
-	path, err := resolveLockfile(path)
+	path, err := RealPath(path)
 	if err != nil {
 		return nil, err
 	}
@@ -228,7 +233,7 @@ func LoadLockfile(path string) (*Lockfile, error) {
 }
 
 func SaveLockfile(path string, lf *Lockfile) error {
-	path, err := resolveLockfile(path)
+	path, err := RealPath(path)
 	if err != nil {
 		return err
 	}
@@ -288,7 +293,7 @@ func writeAtomicMode(path string, data []byte, mode os.FileMode, keepMode bool) 
 // short read-modify-write and returns its release. On Unix it is an OS
 // advisory lock (flock), released by the kernel if the process dies.
 func LockLockfile(path string) (func(), error) {
-	path, err := resolveLockfile(path)
+	path, err := RealPath(path)
 	if err != nil {
 		return nil, err
 	}
