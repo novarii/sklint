@@ -137,6 +137,14 @@ func reorderFlags(fs *flag.FlagSet, args []string) ([]string, error) {
 		if i+1 == len(args) || args[i+1] == "--" {
 			return nil, fmt.Errorf("flag needs an argument: %s", a)
 		}
+		// `--name --dry-run`: the value is missing, not "--dry-run". A value
+		// that looks like a flag must be given as --name=--dry-run.
+		if v := args[i+1]; len(v) > 1 && strings.HasPrefix(v, "-") {
+			k, _, _ := strings.Cut(strings.TrimLeft(v, "-"), "=")
+			if fs.Lookup(k) != nil {
+				return nil, fmt.Errorf("flag needs an argument: %s (got flag %s; use %s=%s for that value)", a, v, a, v)
+			}
+		}
 		i++
 		flags = append(flags, args[i])
 	}

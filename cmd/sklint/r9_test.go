@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"errors"
+	"flag"
 	"os"
 	"path/filepath"
 	"strings"
@@ -89,5 +91,42 @@ func TestPullRefusesCaseCollidingName(t *testing.T) {
 	lf, lerr := upstream.LoadLockfile(lock)
 	if lerr != nil || len(lf.Skills) != 1 {
 		t.Fatalf("lockfile: %v %v", lerr, lf)
+	}
+}
+
+// Item 8: a value flag followed by another sklint flag is a usage error,
+// never the value; `--name=--dry-run` is still a value.
+func TestValueFlagNeverSwallowsFlag(t *testing.T) {
+	dir := t.TempDir()
+	t.Chdir(dir)
+	var hits int32
+	js := countingJudge(t, &hits, nil)
+	defer js.Close()
+	lock := filepath.Join(dir, "lock.json")
+	dest := filepath.Join(dir, "d", "SKILL.md")
+	for name, run := range map[string]func() error{
+		"pull --name --dry-run": func() error {
+			return runPull(append([]string{"https://x.example/SKILL.md", "-o", dest, "--name", "--dry-run"}, judgeFlags(js, lock)...))
+		},
+		"update --lockfile --ci": func() error { return runUpdate([]string{"--lockfile", "--ci"}) },
+		"strip -o -w":            func() error { return runLint([]string{"-o", "-w", "x.md"}, true) },
+		"lint --html -json":      func() error { return runLint([]string{"--html", "-json", "x.md"}, false) },
+	} {
+		var ee exitError
+		if err := run(); !errors.As(err, &ee) || ee.code != 2 {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	for _, p := range []string{dest, filepath.Join(dir, "--ci"), filepath.Join(dir, "-json")} {
+		if _, err := os.Stat(p); err == nil {
+			t.Errorf("%s written", p)
+		}
+	}
+	fs, _, err := parseFlags("pull", []string{"--name=--dry-run", "u"}, func(fs *flag.FlagSet) {
+		fs.String("name", "", "")
+		fs.Bool("dry-run", false, "")
+	})
+	if err != nil || fs.Lookup("name").Value.String() != "--dry-run" || fs.Lookup("dry-run").Value.String() != "false" {
+		t.Fatalf("--name=--dry-run: %v", err)
 	}
 }
