@@ -203,7 +203,11 @@ func TestReorderFlagsDoubleDash(t *testing.T) {
 	fs := flag.NewFlagSet("x", flag.ContinueOnError)
 	var cf commonFlags
 	bindCommon(fs, &cf)
-	if err := fs.Parse(reorderFlags(fs, []string{"a.md", "--json", "--", "-b.md", "--json"})); err != nil {
+	args, err := reorderFlags(fs, []string{"a.md", "--json", "--", "-b.md", "--json"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := fs.Parse(args); err != nil {
 		t.Fatal(err)
 	}
 	if !cf.jsonOut || !slices.Equal(fs.Args(), []string{"a.md", "-b.md", "--json"}) {

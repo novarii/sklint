@@ -68,14 +68,21 @@ func bindCommon(fs *flag.FlagSet, f *commonFlags) {
 // parseFlags binds the common flags and a command's own (extra), parses args
 // and expands ~/ in path flags.
 func parseFlags(name string, args []string, extra func(*flag.FlagSet)) (*flag.FlagSet, commonFlags, error) {
-	fs := flag.NewFlagSet(name, flag.ExitOnError)
+	fs := flag.NewFlagSet(name, flag.ContinueOnError)
 	var cf commonFlags
 	bindCommon(fs, &cf)
 	if extra != nil {
 		extra(fs)
 	}
-	if err := fs.Parse(reorderFlags(fs, args)); err != nil {
-		return nil, cf, err
+	ordered, err := reorderFlags(fs, args)
+	if err == nil {
+		err = fs.Parse(ordered)
+	}
+	if errors.Is(err, flag.ErrHelp) {
+		os.Exit(0)
+	}
+	if err != nil {
+		return nil, cf, exitError{2, err.Error()}
 	}
 	cf.lockfile = upstream.ExpandPath(cf.lockfile)
 	cf.htmlOut = upstream.ExpandPath(cf.htmlOut)
@@ -105,8 +112,9 @@ func (f commonFlags) semaphore() chan struct{} {
 // reorderFlags moves flags appearing after positional arguments ahead of them so
 // `sklint pull <url> -o <dest>` works just like `sklint pull -o <dest> <url>`.
 // Everything after `--` is positional; the result always ends the flags
-// with `--`, so a positional is never parsed as one.
-func reorderFlags(fs *flag.FlagSet, args []string) []string {
+// with `--`, so a positional is never parsed as one. A flag that takes a
+// value but has none (it ends the arguments, or `--` follows) is an error.
+func reorderFlags(fs *flag.FlagSet, args []string) ([]string, error) {
 	var flags, pos []string
 	for i := 0; i < len(args); i++ {
 		a := args[i]
@@ -114,24 +122,25 @@ func reorderFlags(fs *flag.FlagSet, args []string) []string {
 			pos = append(pos, args[i+1:]...)
 			break
 		}
-		if strings.HasPrefix(a, "-") && len(a) > 1 {
-			flags = append(flags, a)
-			if !strings.Contains(a, "=") {
-				name := strings.TrimLeft(a, "-")
-				if fl := fs.Lookup(name); fl != nil {
-					if bf, ok := fl.Value.(interface{ IsBoolFlag() bool }); !ok || !bf.IsBoolFlag() {
-						if i+1 < len(args) {
-							i++
-							flags = append(flags, args[i])
-						}
-					}
-				}
-			}
+		if !strings.HasPrefix(a, "-") || len(a) == 1 {
+			pos = append(pos, a)
 			continue
 		}
-		pos = append(pos, a)
+		flags = append(flags, a)
+		fl := fs.Lookup(strings.TrimLeft(a, "-"))
+		if fl == nil || strings.Contains(a, "=") {
+			continue
+		}
+		if bf, ok := fl.Value.(interface{ IsBoolFlag() bool }); ok && bf.IsBoolFlag() {
+			continue
+		}
+		if i+1 == len(args) || args[i+1] == "--" {
+			return nil, fmt.Errorf("flag needs an argument: %s", a)
+		}
+		i++
+		flags = append(flags, args[i])
 	}
-	return append(append(flags, "--"), pos...)
+	return append(append(flags, "--"), pos...), nil
 }
 
 func defaultLockfile() string {
@@ -307,19 +316,46 @@ func resolveSkillFiles(targets []string) ([]string, error) {
 // resolveSkillFilesSkipped also returns SKILL.md candidates it could not or
 // would not audit: an audit that skipped one is incomplete.
 func resolveSkillFilesSkipped(targets []string) ([]string, []string, error) {
-	var files, skipped []string
+	found, err := scanSkills(targets)
+	var shown []string
+	for _, f := range found.files {
+		shown = append(shown, f.shown)
+	}
+	return shown, found.skipped, err
+}
+
+// skillFile is a SKILL.md a scan found: the physical path it walked (read
+// and written) and the path as the user would name it (for messages).
+type skillFile struct{ path, shown string }
+
+type scanResult struct {
+	files   []skillFile
+	skipped []string // candidates not audited
+	// hardLinks: pairs of distinct entries that are one file; audited
+	// once, but never written in place.
+	hardLinks []string
+}
+
+// scanSkills is resolveSkillFiles with physical paths, skips and hard links.
+func scanSkills(targets []string) (scanResult, error) {
+	var res scanResult
 	skip := func(format, shown string) {
 		msg := fmt.Sprintf(format, render.Safe(shown))
 		fmt.Fprintln(os.Stderr, "sklint: "+msg)
-		skipped = append(skipped, msg)
+		res.skipped = append(res.skipped, msg)
 	}
 	// Each target is its own root with its own traversal policy (which
 	// directories it has seen, which links it may follow); only the files
 	// found are deduplicated, so the order of the targets doesn't matter.
 	var seenDir map[string]bool
 	seenFile := map[string]bool{}
-	var seenInfo []os.FileInfo
-	add := func(p string) {
+	type seen struct {
+		fi    os.FileInfo
+		real  string
+		shown string
+	}
+	var seenInfo []seen
+	add := func(p, shown string) {
 		real, err := filepath.EvalSymlinks(p)
 		if err != nil {
 			real = p
@@ -331,21 +367,27 @@ func resolveSkillFilesSkipped(targets []string) ([]string, []string, error) {
 		// One file under two names (SKILL.md and skill.md on a
 		// case-insensitive volume, hard links) is audited once.
 		if fi, err := os.Stat(p); err == nil {
-			if slices.ContainsFunc(seenInfo, func(o os.FileInfo) bool { return os.SameFile(o, fi) }) {
+			for _, o := range seenInfo {
+				if !os.SameFile(o.fi, fi) {
+					continue
+				}
+				if !(strings.EqualFold(o.real, real) && caseInsensitiveAt(real)) {
+					res.hardLinks = append(res.hardLinks, fmt.Sprintf("%s and %s are hard links to the same file; sanitize one and re-link", o.shown, shown))
+				}
 				return
 			}
-			seenInfo = append(seenInfo, fi)
+			seenInfo = append(seenInfo, seen{fi, real, shown})
 		}
-		files = append(files, p)
+		res.files = append(res.files, skillFile{p, shown})
 	}
-	// walk scans display (resolved to its real path). bound is the directory
-	// links must stay inside: the scanned directory, or a linked skill
-	// directory's own real path once we followed it out of there. top marks
-	// the scanned directory itself, whose direct children may link anywhere
-	// (the `npx skills add` layout).
-	var walk func(display, bound string, top bool) error
-	walk = func(display, bound string, top bool) error {
-		real, err := filepath.EvalSymlinks(display)
+	// walk scans dir (the physical path; display is how it is shown).
+	// bound is the directory links must stay inside: the scanned directory,
+	// or a linked skill directory's own real path once we followed it out
+	// of there. top marks the scanned directory itself, whose direct
+	// children may link anywhere (the `npx skills add` layout).
+	var walk func(dir, display, bound string, top bool) error
+	walk = func(dir, display, bound string, top bool) error {
+		real, err := filepath.EvalSymlinks(dir)
 		if err != nil {
 			return err
 		}
@@ -357,8 +399,12 @@ func resolveSkillFilesSkipped(targets []string) ([]string, []string, error) {
 			if err != nil {
 				return err
 			}
-			rel, _ := filepath.Rel(real, p)
-			shown := filepath.Join(display, rel)
+			// Shown under the name the user gave, never collapsed lexically
+			// (`link/../demo` is not `demo`).
+			shown := display
+			if rel, _ := filepath.Rel(real, p); rel != "." {
+				shown = strings.TrimSuffix(display, string(filepath.Separator)) + string(filepath.Separator) + rel
+			}
 			isSkillMD := strings.EqualFold(d.Name(), "SKILL.md")
 			if d.IsDir() {
 				if p != real && (d.Name() == ".git" || d.Name() == "node_modules" || d.Name() == "__pycache__") {
@@ -389,13 +435,13 @@ func resolveSkillFilesSkipped(targets []string) ([]string, []string, error) {
 						return nil
 					}
 					if within(target, bound) {
-						return walk(shown, bound, false)
+						return walk(p, shown, bound, false)
 					}
 					if inTop {
 						// An installed skill linked from elsewhere: followed,
 						// but said out loud, and its own links stay inside it.
 						fmt.Fprintf(os.Stderr, "sklint: following %s -> %s (outside the scanned directory)\n", render.Safe(shown), render.Safe(target))
-						return walk(shown, target, false)
+						return walk(p, shown, target, false)
 					}
 					fmt.Fprintf(os.Stderr, "sklint: not following %s (directory symlink leaving the scanned directory)\n", render.Safe(shown))
 					return nil
@@ -419,7 +465,7 @@ func resolveSkillFilesSkipped(targets []string) ([]string, []string, error) {
 					return nil
 				}
 			}
-			add(shown)
+			add(p, shown)
 			return nil
 		})
 	}
@@ -427,26 +473,26 @@ func resolveSkillFilesSkipped(targets []string) ([]string, []string, error) {
 		t = upstream.ExpandPath(t)
 		fi, err := os.Stat(t)
 		if err != nil {
-			return nil, nil, err
+			return res, err
 		}
 		if !fi.IsDir() {
 			if !fi.Mode().IsRegular() {
-				return nil, nil, fmt.Errorf("%s is not a regular file", t)
+				return res, fmt.Errorf("%s is not a regular file", t)
 			}
-			add(t) // named explicitly: trusted, symlink or not
+			add(t, t) // named explicitly: trusted, symlink or not
 			continue
 		}
 		root, err := filepath.EvalSymlinks(t)
 		if err != nil {
-			return nil, nil, err
+			return res, err
 		}
 		seenDir = map[string]bool{}
-		if err := walk(t, root, true); err != nil {
-			return nil, nil, err
+		if err := walk(t, t, root, true); err != nil {
+			return res, err
 		}
 	}
-	sort.Strings(files)
-	return files, skipped, nil
+	slices.SortFunc(res.files, func(a, b skillFile) int { return strings.Compare(a.shown, b.shown) })
+	return res, nil
 }
 
 // within reports whether path p lies inside directory dir.
@@ -459,14 +505,14 @@ func within(p, dir string) bool {
 // lockDest returns the destination as recorded in the lockfile: a ~/ path is
 // kept as written (portable across machines), anything else made absolute.
 func lockDest(p string) (string, error) {
-	if hasDotDot(p) {
+	if upstream.HasDotDot(p) {
 		// `..` after a symlink is relative to the link's target, never
 		// collapsed on the path as written. The file itself stays as named.
 		dir, base := filepath.Split(p)
 		if base == ".." || base == "." || base == "" {
 			return "", fmt.Errorf("%s does not name a file", p)
 		}
-		return filepath.Join(canonical(dir), base), nil
+		return filepath.Join(upstream.Canonical(dir), base), nil
 	}
 	if strings.HasPrefix(p, "~/") {
 		rest := filepath.Clean(p[2:])
@@ -763,26 +809,36 @@ func runLint(args []string, stripMode bool) error {
 		return fmt.Errorf("specify at least one SKILL.md file or directory")
 	}
 
-	files, skipped, err := resolveSkillFilesSkipped(fs.Args())
+	found, err := scanSkills(fs.Args())
 	if err != nil {
 		return err
 	}
+	files, skipped := found.files, found.skipped
 	if outFile != "" && len(files) > 1 {
 		return fmt.Errorf("-o can only be used with a single input file")
 	}
 	// -o naming the input itself (the same directory entry) is an in-place
 	// write, with its checks; another link to the same file is refused.
-	if outFile != "" && len(files) == 1 && sameFile(outFile, files[0]) {
-		if co, ci := canonical(outFile), canonical(files[0]); co != ci && !(strings.EqualFold(co, ci) && caseInsensitiveAt(co)) {
+	if outFile != "" && len(files) == 1 && sameFile(outFile, files[0].path) {
+		if co, ci := upstream.Canonical(outFile), upstream.Canonical(files[0].path); co != ci && !(strings.EqualFold(co, ci) && caseInsensitiveAt(co)) {
 			return fmt.Errorf("-o names a hard link to the input; use -w or a new path")
 		}
 		writeInPlace, outFile = true, ""
 	}
-	outputs := map[string]string{"--html": cf.htmlOut, "-o": outFile, "--lockfile": cf.lockfile}
-	for _, f := range files {
-		outputs["input "+f] = f
+	// Sanitizing one name of a hard-linked file in place would change the
+	// others unseen.
+	if writeInPlace && len(found.hardLinks) > 0 {
+		return errors.New(strings.Join(found.hardLinks, "; "))
 	}
-	if err := checkOutputs(outputs); err != nil {
+	lf, err := upstream.LoadLockfile(cf.lockfile)
+	if err != nil {
+		return err
+	}
+	outputs := map[string]string{"-o": outFile}
+	for _, f := range files {
+		outputs["input "+f.shown] = f.path
+	}
+	if err := checkRunOutputs(cf, lf, outputs); err != nil {
 		return err
 	}
 	if len(files) == 0 && len(skipped) == 0 {
@@ -792,11 +848,14 @@ func runLint(args []string, stripMode bool) error {
 		}
 		return fmt.Errorf("no SKILL.md files found")
 	}
-	// Destinations are checked before anything is judged.
+	// Destinations are checked before anything is judged, and what -o
+	// holds now is what it must still hold when written.
+	var outBefore string
 	if outFile != "" {
 		if err := checkDest(outFile); err != nil {
 			return err
 		}
+		outBefore = fileDigest(outFile)
 	}
 	toStdout := stripMode && !writeInPlace && outFile == ""
 	if toStdout && !cf.jsonOut && len(files) > 1 {
@@ -809,8 +868,6 @@ func runLint(args []string, stripMode bool) error {
 	}
 	sem := cf.semaphore()
 	store := cache.New("")
-	// Best effort: without a readable lockfile, rewrites are just reviewed.
-	lf, _ := upstream.LoadLockfile(cf.lockfile)
 
 	// Evaluate files concurrently over the shared HTTP/2 pool & semaphore.
 	// docs bounds how many files are loaded at once (as many as blocks may be
@@ -820,26 +877,24 @@ func runLint(args []string, stripMode bool) error {
 	reports := make([]render.Report, len(files))
 	errs := make([]error, len(files))
 	var wg sync.WaitGroup
-	for i, path := range files {
+	for i, f := range files {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			docs <- struct{}{}
 			defer func() { <-docs }()
-			raw, err := readSkillFile(path)
+			raw, err := readSkillFile(f.path)
 			if err != nil {
 				errs[i] = err
 				return
 			}
 			// The file the result is for: the input, or -o's destination.
-			dest := cmp.Or(outFile, path)
-			opts := circuit.Options{Mode: mode, DestPath: absOrSame(dest), Lockfile: cf.customLockfile()}
-			if lf != nil {
-				// A tracked install: its own sklint rewrite is recognised by
-				// the lockfile entry, exactly as update would.
-				opts.DestPath, opts.Name, opts.SourceURL = trackedOptions(lf, dest, opts.DestPath)
-			}
-			reports[i], errs[i] = analyzeContent(context.Background(), labelForPath(path), path, opts, string(raw), j, store, sem, cf.noCache)
+			// A tracked install's own sklint rewrite is recognised by the
+			// lockfile entry, exactly as update would.
+			dest := cmp.Or(outFile, f.path)
+			opts := circuit.Options{Mode: mode, Lockfile: cf.customLockfile()}
+			opts.DestPath, opts.Name, opts.SourceURL = trackedOptions(lf, dest, destPath(dest))
+			reports[i], errs[i] = analyzeContent(context.Background(), labelForPath(f.shown), f.shown, opts, string(raw), j, store, sem, cf.noCache)
 		}()
 	}
 	wg.Wait()
@@ -852,8 +907,8 @@ func runLint(args []string, stripMode bool) error {
 	}
 	for i, e := range errs {
 		if e != nil {
-			reports[i] = j.errorReport(labelForPath(files[i]), files[i], e.Error())
-			failures = append(failures, fmt.Sprintf("%s: %v", files[i], e))
+			reports[i] = j.errorReport(labelForPath(files[i].shown), files[i].shown, e.Error())
+			failures = append(failures, fmt.Sprintf("%s: %v", files[i].shown, e))
 		}
 	}
 
@@ -873,21 +928,26 @@ func runLint(args []string, stripMode bool) error {
 		if !stripMode {
 			continue
 		}
-		dest := outFile
+		w := sanitizedWrite{input: files[i].path, dest: outFile, shown: cmp.Or(outFile, files[i].shown), before: outBefore}
 		if writeInPlace {
-			dest = files[i]
+			w.dest, w.inPlace = files[i].path, true
+		}
+		// A refused or failed write is in the report, whatever its format.
+		failed := func(err error) {
+			reports[i].InstallError = err.Error()
+			failures = append(failures, fmt.Sprintf("%s: %v", w.shown, err))
 		}
 		switch {
 		case c["BLOCK"] > 0:
-			msg := fmt.Sprintf("refusing to write %s: %d BLOCK finding(s) detected", cmp.Or(dest, files[i]), c["BLOCK"])
+			msg := fmt.Sprintf("refusing to write %s: %d BLOCK finding(s) detected", w.shown, c["BLOCK"])
 			fmt.Fprintln(os.Stderr, render.Safe(msg))
 			blockRefusals = append(blockRefusals, msg)
-		case dest != "":
-			if err := writeSanitized(files[i], dest, writeInPlace, rep); err != nil {
-				failures = append(failures, err.Error())
+		case w.dest != "":
+			if err := writeSanitized(w, rep); err != nil {
+				failed(err)
 			}
 		case emptied(rep):
-			failures = append(failures, fmt.Sprintf("%s: %v", files[i], errEmptied))
+			failed(errEmptied)
 		case !cf.jsonOut:
 			if _, err := io.WriteString(os.Stdout, rep.AfterMD); err != nil {
 				return fmt.Errorf("writing sanitized output: %w", err)
@@ -970,25 +1030,38 @@ func emptied(rep render.Report) bool {
 	return strings.TrimSpace(rep.AfterMD) == "" && strings.TrimSpace(rep.Input) != ""
 }
 
-// writeSanitized writes a strip result to dest. In place, the input must
-// still be what was judged.
-func writeSanitized(input, dest string, inPlace bool, rep render.Report) error {
+// sanitizedWrite is one strip result to write: the physical input and
+// destination paths, the destination as shown, and (for -o) the digest the
+// destination had before judging.
+type sanitizedWrite struct {
+	input, dest, shown, before string
+	inPlace                    bool
+}
+
+// writeSanitized writes a strip result. In place, the input must still be
+// what was judged; with -o, the destination must still hold what it did.
+func writeSanitized(w sanitizedWrite, rep render.Report) error {
 	if emptied(rep) {
-		return fmt.Errorf("%s: %w", dest, errEmptied)
+		return errEmptied
 	}
-	if inPlace {
-		if cur, err := readSkillFile(input); err != nil || string(cur) != rep.Input {
-			return fmt.Errorf("%s changed while it was being judged; not written", input)
+	if bodyEmpty(rep.AfterMD) && !bodyEmpty(rep.Input) {
+		return errors.New("sanitizing left only structure (rules, empty headings, bare markers); refusing to write it")
+	}
+	if w.inPlace {
+		if cur, err := readSkillFile(w.input); err != nil || string(cur) != rep.Input {
+			return errors.New("changed while it was being judged; not written")
 		}
+	} else if fileDigest(w.dest) != w.before {
+		return errors.New("changed while the input was being judged; not written")
 	}
-	written, err := writeFileIfChanged(dest, []byte(rep.AfterMD))
+	written, err := writeFileIfChanged(w.dest, []byte(rep.AfterMD))
 	if err != nil {
-		return fmt.Errorf("%s: %v", dest, err)
+		return err
 	}
 	if written {
-		fmt.Fprintf(os.Stderr, "wrote sanitized skill: %s (%d -> %d lines)\n", render.Safe(dest), rep.BeforeLines, rep.AfterLines)
+		fmt.Fprintf(os.Stderr, "wrote sanitized skill: %s (%d -> %d lines)\n", render.Safe(w.shown), rep.BeforeLines, rep.AfterLines)
 	} else {
-		fmt.Fprintf(os.Stderr, "unchanged skill (skipped write): %s (%d lines)\n", render.Safe(dest), rep.BeforeLines)
+		fmt.Fprintf(os.Stderr, "unchanged skill (skipped write): %s (%d lines)\n", render.Safe(w.shown), rep.BeforeLines)
 	}
 	return nil
 }
@@ -1012,10 +1085,10 @@ func sameFile(a, b string) bool {
 	if a == "" || b == "" {
 		return false
 	}
-	if !hasDotDot(a) && !hasDotDot(b) && filepath.Clean(a) == filepath.Clean(b) {
+	if !upstream.HasDotDot(a) && !upstream.HasDotDot(b) && filepath.Clean(a) == filepath.Clean(b) {
 		return true
 	}
-	ra, rb := canonical(a), canonical(b)
+	ra, rb := upstream.Canonical(a), upstream.Canonical(b)
 	if ra == rb {
 		return true
 	}
@@ -1068,53 +1141,13 @@ func swapCase(s string) string {
 	}, s)
 }
 
-// hasDotDot reports whether p has a `..` component.
-func hasDotDot(p string) bool {
-	return slices.Contains(strings.FieldsFunc(p, isSep), "..")
-}
-
-func isSep(r rune) bool { return r < 0x80 && os.IsPathSeparator(uint8(r)) }
-
-// canonical is p's real path: walked one component at a time, each
-// existing one resolved through its symlinks before the next applies, so
-// `..` after a symlink goes up from the link's target, as the OS does.
-// What doesn't exist yet is attached as written.
-func canonical(p string) string {
-	p = upstream.ExpandPath(p)
-	if !filepath.IsAbs(p) {
-		wd, err := os.Getwd()
-		if err != nil {
-			return filepath.Clean(p)
-		}
-		p = wd + string(filepath.Separator) + p // not Join: it would collapse `..`
-	}
-	vol := filepath.VolumeName(p)
-	cur := vol + string(filepath.Separator)
-	parts := strings.FieldsFunc(p[len(vol):], isSep)
-	for i, part := range parts {
-		switch part {
-		case ".":
-			continue
-		case "..":
-			cur = filepath.Dir(cur)
-			continue
-		}
-		next := filepath.Join(cur, part)
-		if _, err := os.Lstat(next); err != nil {
-			return filepath.Join(append([]string{cur}, parts[i:]...)...)
-		}
-		if r, err := filepath.EvalSymlinks(next); err == nil {
-			next = r
-		}
-		cur = next
-	}
-	return cur
-}
-
 // trackedOptions finds the lockfile entry installed at path and returns the
 // destination (as recorded), name and source URL its rewrites carry. An
 // untracked file keeps dest and gets no source: its rewrites are reviewed.
 func trackedOptions(lf *upstream.Lockfile, path, dest string) (string, string, string) {
+	if lf == nil {
+		return dest, "", ""
+	}
 	for n, e := range lf.Skills {
 		if d := upstream.ExpandPath(e.Dest); sameFile(d, path) {
 			return e.Dest, trackedName(n, d), e.URL
@@ -1142,10 +1175,13 @@ func checkOutputs(named map[string]string) error {
 			list = append(list, kv{role, p})
 		}
 	}
-	// A report is never written through a link: say so before any judging.
+	// A report is never written through a link, or over anything but a
+	// regular file: say so before any judging.
 	if h := named["--html"]; h != "" {
 		if fi, err := os.Lstat(h); err == nil && fi.Mode()&os.ModeSymlink != 0 {
 			return fmt.Errorf("--html %s is a symlink; refusing to write a report through it", h)
+		} else if err == nil && !fi.Mode().IsRegular() {
+			return fmt.Errorf("--html %s is not a regular file; refusing to replace it", h)
 		}
 	}
 	sort.Slice(list, func(i, j int) bool { return list[i].role < list[j].role })
@@ -1159,7 +1195,32 @@ func checkOutputs(named map[string]string) error {
 	return nil
 }
 
-func absOrSame(p string) string {
+// checkRunOutputs is the one collision check every command makes before
+// any work: its outputs (--html, --lockfile, and named) must differ from
+// each other and its inputs, and no report or lockfile may land on a skill
+// the lockfile tracks.
+func checkRunOutputs(cf commonFlags, lf *upstream.Lockfile, named map[string]string) error {
+	named["--html"], named["--lockfile"] = cf.htmlOut, cf.lockfile
+	if err := checkOutputs(named); err != nil {
+		return err
+	}
+	if lf == nil {
+		return nil
+	}
+	for _, n := range slices.Sorted(maps.Keys(lf.Skills)) {
+		if err := checkOutputs(map[string]string{"skill " + n: upstream.ExpandPath(lf.Skills[n].Dest), "--html": cf.htmlOut, "--lockfile": cf.lockfile}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// destPath is a destination as a rewrite names it: resolved like a
+// lockfile destination (symlinks before `..`, absolute or under ~/).
+func destPath(p string) string {
+	if d, err := lockDest(p); err == nil {
+		return d
+	}
 	if a, err := filepath.Abs(p); err == nil {
 		return a
 	}
@@ -1277,35 +1338,25 @@ func runPull(args []string) error {
 		}
 		return nil
 	}
-	if err := checkOutputs(map[string]string{"-o": dest, "--lockfile": cf.lockfile, "--html": cf.htmlOut}); err != nil {
+	lf, err := upstream.LoadLockfile(cf.lockfile)
+	if err != nil {
+		return err
+	}
+	if err := checkRunOutputs(cf, lf, map[string]string{"-o": dest}); err != nil {
 		return err
 	}
 	if err := checkDest(dest); err != nil {
 		return err
 	}
+	if !dryRun {
+		if err := checkLock(lf); err != nil {
+			return err
+		}
+	}
 	// What the destination and its lockfile entry hold before anything is
 	// fetched: the commit refuses if either changes meanwhile.
 	before := fileDigest(dest)
-	var prior upstream.LockEntry
-	tracked := false
-	if lf, err := upstream.LoadLockfile(cf.lockfile); err != nil {
-		if !dryRun {
-			return err
-		}
-	} else {
-		if !dryRun {
-			if err := checkLock(lf); err != nil {
-				return err
-			}
-		}
-		prior, tracked = lf.Skills[name]
-		// The report must not overwrite any installed skill.
-		for n, e := range lf.Skills {
-			if err := checkOutputs(map[string]string{"skill " + n: upstream.ExpandPath(e.Dest), "--html": cf.htmlOut}); err != nil {
-				return err
-			}
-		}
-	}
+	prior, tracked := lf.Skills[name]
 
 	j, err := newLazyJudge(cf)
 	if err != nil {
@@ -1386,10 +1437,10 @@ func (f commonFlags) blockError(msg string) error {
 // customLockfile is --lockfile when it isn't the default, else "": a
 // rewritten update command must update the lockfile tracking the skill.
 func (f commonFlags) customLockfile() string {
-	if l := absOrSame(f.lockfile); l != absOrSame(defaultLockfile()) {
-		return l
+	if sameFile(f.lockfile, defaultLockfile()) {
+		return ""
 	}
-	return ""
+	return destPath(f.lockfile)
 }
 
 func (f commonFlags) timeout() time.Duration { return time.Duration(f.timeoutSec) * time.Second }
@@ -1430,11 +1481,11 @@ func runUpdate(args []string) error {
 	if err != nil {
 		return err
 	}
-	if err := checkOutputs(map[string]string{"--lockfile": cf.lockfile, "--html": cf.htmlOut}); err != nil {
-		return err
-	}
 	lf, err := upstream.LoadLockfile(cf.lockfile)
 	if err != nil {
+		return err
+	}
+	if err := checkRunOutputs(cf, lf, map[string]string{}); err != nil {
 		return err
 	}
 	if len(lf.Skills) == 0 {
@@ -1453,11 +1504,6 @@ func runUpdate(args []string) error {
 		return err
 	}
 	policy := policyID(mode, j)
-	for n, e := range lf.Skills {
-		if err := checkOutputs(map[string]string{"skill " + n: upstream.ExpandPath(e.Dest), "--lockfile": cf.lockfile, "--html": cf.htmlOut}); err != nil {
-			return err
-		}
-	}
 	// Two entries writing one file would overwrite each other's result.
 	if clash := clashingSkills(lf); len(clash) > 0 {
 		return fmt.Errorf("lockfile entries share a destination: %s; fix %s before updating", strings.Join(clash, ", "), cf.lockfile)
@@ -1678,11 +1724,11 @@ func commitSkill(c skillCommit) (bool, error) {
 	return written, nil
 }
 
-// bodyEmpty reports whether a skill has nothing outside its frontmatter.
+// bodyEmpty reports whether a skill has nothing substantive outside its
+// frontmatter: only structural blocks (rules, empty headings, bare list
+// markers), as the circuit classifies them.
 func bodyEmpty(content string) bool {
-	content = strings.TrimPrefix(strings.ReplaceAll(content, "\r\n", "\n"), "\ufeff")
-	_, rest, _ := markdown.ExtractFrontmatter(content)
-	return strings.TrimSpace(rest) == ""
+	return !slices.ContainsFunc(markdown.Split(content), circuit.Substantive)
 }
 
 // fileDigest identifies a file's current content: "" when it doesn't exist,

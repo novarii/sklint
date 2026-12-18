@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -407,4 +408,47 @@ func ExpandPath(p string) string {
 		}
 	}
 	return p
+}
+
+// HasDotDot reports whether p has a `..` component.
+func HasDotDot(p string) bool {
+	return slices.Contains(strings.FieldsFunc(p, isSep), "..")
+}
+
+func isSep(r rune) bool { return r < 0x80 && os.IsPathSeparator(uint8(r)) }
+
+// Canonical is p's real path: walked one component at a time, each
+// existing one resolved through its symlinks before the next applies, so
+// `..` after a symlink goes up from the link's target, as the OS does.
+// What doesn't exist yet is attached as written.
+func Canonical(p string) string {
+	p = ExpandPath(p)
+	if !filepath.IsAbs(p) {
+		wd, err := os.Getwd()
+		if err != nil {
+			return filepath.Clean(p)
+		}
+		p = wd + string(filepath.Separator) + p // not Join: it would collapse `..`
+	}
+	vol := filepath.VolumeName(p)
+	cur := vol + string(filepath.Separator)
+	parts := strings.FieldsFunc(p[len(vol):], isSep)
+	for i, part := range parts {
+		switch part {
+		case ".":
+			continue
+		case "..":
+			cur = filepath.Dir(cur)
+			continue
+		}
+		next := filepath.Join(cur, part)
+		if _, err := os.Lstat(next); err != nil {
+			return filepath.Join(append([]string{cur}, parts[i:]...)...)
+		}
+		if r, err := filepath.EvalSymlinks(next); err == nil {
+			next = r
+		}
+		cur = next
+	}
+	return cur
 }

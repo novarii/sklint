@@ -168,6 +168,8 @@ func passLabel(pass int) string {
 func writeReport(outPath string, data []byte) error {
 	if fi, err := os.Lstat(outPath); err == nil && fi.Mode()&os.ModeSymlink != 0 {
 		return fmt.Errorf("%s is a symlink; refusing to write a report through it", outPath)
+	} else if err == nil && !fi.Mode().IsRegular() {
+		return fmt.Errorf("%s is not a regular file; refusing to replace it with a report", outPath)
 	}
 	dir := filepath.Dir(outPath)
 	if err := os.MkdirAll(dir, 0o755); err != nil {

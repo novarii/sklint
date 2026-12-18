@@ -602,7 +602,7 @@ func TestRound4Main(t *testing.T) {
 	if err != nil || emptyRep.Counts["STRIP"] != 1 {
 		t.Fatalf("lint of an emptied skill: %v %v", err, emptyRep.Counts)
 	}
-	if err := writeSanitized(filepath.Join(dir, "e.md"), filepath.Join(dir, "e.md"), false, emptyRep); err == nil {
+	if err := writeSanitized(sanitizedWrite{input: filepath.Join(dir, "e.md"), dest: filepath.Join(dir, "e.md"), shown: "e.md"}, emptyRep); err == nil {
 		t.Fatal("empty result accepted")
 	}
 

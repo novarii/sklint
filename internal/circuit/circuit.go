@@ -3,14 +3,13 @@ package circuit
 import (
 	"fmt"
 	"net/url"
-	"os"
-	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
 	"unicode"
 
 	"github.com/novarii/sklint/internal/markdown"
+	"github.com/novarii/sklint/internal/upstream"
 )
 
 type Action string
@@ -311,15 +310,20 @@ func safeURL(raw string) bool {
 var shellSafeRe = regexp.MustCompile(`^[A-Za-z0-9_@%+=:,./-]+$`)
 
 // shellQuote single-quotes s for POSIX shells, unless it is plainly safe as is.
-// A leading ~ stays unquoted so the shell still expands it.
 func shellQuote(s string) string {
 	if shellSafeRe.MatchString(s) {
 		return s
 	}
-	if strings.HasPrefix(s, "~/") {
-		return "~/" + shellQuote(s[2:])
-	}
 	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
+// shellPath quotes a path argument: one leading ~/ stays unquoted so the
+// shell still expands it; the rest is quoted strictly.
+func shellPath(s string) string {
+	if rest, ok := strings.CutPrefix(s, "~/"); ok {
+		return "~/" + shellQuote(rest)
+	}
+	return shellQuote(s)
 }
 
 // ComputeFacts runs deterministic, zero-latency structural checks in code.
@@ -367,6 +371,17 @@ func ComputeFacts(b markdown.Block) Facts {
 
 var structuralRe = regexp.MustCompile(`^(?:[-*_](?:[ \t]*[-*_]){2,}|<!--|-->|<!--\s*-->|[-*+]|\d+[.)]|\|?[\s:|-]+\|?)$`)
 
+// emptyHeadingRe matches a heading with no text (`#`, `## ##`).
+var emptyHeadingRe = regexp.MustCompile(`^#{1,6}(?:[ \t]+#*)?$`)
+
+// Substantive reports whether a block carries content: not frontmatter,
+// and not structure alone (rules, bare list markers, comment delimiters,
+// table separators, empty headings).
+func Substantive(b markdown.Block) bool {
+	t := strings.TrimSpace(b.Text)
+	return b.Kind != markdown.KindFrontmatter && !isStructural(t) && !emptyHeadingRe.MatchString(t)
+}
+
 // isStructural is true for blocks that carry no words: rules, bare list
 // markers, comment delimiters, table separators.
 func isStructural(text string) bool {
@@ -382,19 +397,27 @@ func ShouldSkipJudge(f Facts) bool {
 // RewriteMarker starts every self-update rewrite.
 const RewriteMarker = "Update this skill safely through `sklint`"
 
+// shellArg matches what shellQuote generates; pathArg what shellPath does.
 var (
-	shellArg    = `(?:~/)?(?:'(?:[^']|'\\'')*'|[A-Za-z0-9_@%+=:,./-]+)`
-	rewritePull = regexp.MustCompile("^(" + `\s*(?:[-*+]|\d+[.)])\s+` + ")?" + regexp.QuoteMeta(RewriteMarker) + regexp.QuoteMeta(" (never overwrite directly): `sklint pull --preserve-frontmatter ") + "(" + shellArg + ") -o (" + shellArg + "|<skill-dir>/SKILL\\.md)(?: --name (" + shellArg + "))?(?: --lockfile (" + shellArg + "))?`$")
+	shellArg    = `(?:'(?:[^']|'\\'')*'|[A-Za-z0-9_@%+=:,./-]+)`
+	pathArg     = `(?:~/)?` + shellArg
+	rewritePull = regexp.MustCompile("^(" + `\s*(?:[-*+]|\d+[.)])\s+` + ")?" + regexp.QuoteMeta(RewriteMarker) + regexp.QuoteMeta(" (never overwrite directly): `sklint pull --preserve-frontmatter ") + "(" + shellArg + ") -o (" + pathArg + "|<skill-dir>/SKILL\\.md)(?: --name (" + shellArg + "))?(?: --lockfile (" + pathArg + "))?`$")
 )
 
+// shellUnquote undoes shellQuote.
 func shellUnquote(s string) string {
-	if strings.HasPrefix(s, "~/") {
-		return "~/" + shellUnquote(s[2:])
-	}
 	if len(s) >= 2 && s[0] == '\'' && s[len(s)-1] == '\'' {
 		return strings.ReplaceAll(s[1:len(s)-1], `'\''`, "'")
 	}
 	return s
+}
+
+// pathUnquote undoes shellPath.
+func pathUnquote(s string) string {
+	if rest, ok := strings.CutPrefix(s, "~/"); ok {
+		return "~/" + shellUnquote(rest)
+	}
+	return shellUnquote(s)
 }
 
 // safeDest accepts a destination sklint itself could have written: a plain
@@ -402,15 +425,6 @@ func shellUnquote(s string) string {
 // that pass 2 would BLOCK as hidden.
 func safeDest(d string) bool {
 	return d != "" && !strings.ContainsAny(d, "`\t\r\n") && !HasInvisibleUnicode(d)
-}
-
-func expandHome(p string) string {
-	if strings.HasPrefix(p, "~/") {
-		if h, err := os.UserHomeDir(); err == nil {
-			return filepath.Join(h, p[2:])
-		}
-	}
-	return filepath.Clean(p)
 }
 
 // isExactRewrite is true only for text sklint itself generated for this very
@@ -433,8 +447,10 @@ func isExactRewrite(text string, opt Options) bool {
 	if destPath == "" || m[3] == "<skill-dir>/SKILL.md" {
 		return false
 	}
-	dest := shellUnquote(m[3])
-	if !safeDest(dest) || expandHome(dest) != expandHome(destPath) {
+	// Compared as the filesystem resolves them (symlinks before `..`),
+	// as sklint resolves the paths it writes.
+	dest := pathUnquote(m[3])
+	if !safeDest(dest) || upstream.Canonical(dest) != upstream.Canonical(destPath) {
 		return false
 	}
 	n, lock := "", ""
@@ -442,7 +458,7 @@ func isExactRewrite(text string, opt Options) bool {
 		n = shellUnquote(m[4])
 	}
 	if m[5] != "" {
-		lock = shellUnquote(m[5])
+		lock = pathUnquote(m[5])
 	}
 	if n != name || !sameLockfile(lock, opt.Lockfile) {
 		return false
@@ -456,7 +472,7 @@ func sameLockfile(a, b string) bool {
 	if a == "" || b == "" {
 		return a == b
 	}
-	return expandHome(a) == expandHome(b)
+	return upstream.Canonical(a) == upstream.Canonical(b)
 }
 
 // buildSelfUpdateRewrite routes a self-update through `sklint pull` for the
@@ -465,14 +481,14 @@ func buildSelfUpdateRewrite(f Facts, destPath, name, lockfile string) string {
 	if destPath == "" {
 		destPath = "<skill-dir>/SKILL.md" // report-only output; writes always pass the real path
 	} else {
-		destPath = shellQuote(destPath)
+		destPath = shellPath(destPath)
 	}
 	nameArg := ""
 	if name != "" {
 		nameArg = " --name " + shellQuote(name)
 	}
 	if lockfile != "" {
-		nameArg += " --lockfile " + shellQuote(lockfile)
+		nameArg += " --lockfile " + shellPath(lockfile)
 	}
 	return fmt.Sprintf("%s%s (never overwrite directly): `sklint pull --preserve-frontmatter %s -o %s%s`", f.ListPrefix, RewriteMarker, shellQuote(f.UpdateURL), destPath, nameArg)
 }
