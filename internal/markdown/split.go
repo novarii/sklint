@@ -2,6 +2,7 @@ package markdown
 
 import (
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"unicode"
@@ -556,11 +557,25 @@ func Split(content string) []Block {
 	// the container it was in has not ended. What follows in that container
 	// is Uncertain: fence tracking there is where the splitter can be wrong.
 	containerFence := false
+	// A heading inside a list item is the context of that item only: the
+	// document heading it replaced (outerHeading) comes back when the list
+	// ends, once the block buffered then is flushed (restoreHeading).
+	outerHeading, listHeading, restoreHeading := "", false, false
+	// tick: the length of a backtick run opening a code span that a later
+	// line of the same paragraph closes (0: none); a `<!--` inside it is
+	// text. spans answers whether such a later line exists.
+	tick := 0
+	var spans spanIndex
 
 	flush := func(endLine int) {
 		inListItem = false
 		code, u := isCode, unsure
 		isCode, unsure = false, false
+		defer func() {
+			if restoreHeading {
+				heading, listHeading, restoreHeading = outerHeading, false, false
+			}
+		}()
 		if len(buf) == 0 {
 			return
 		}
@@ -635,6 +650,7 @@ func Split(content string) []Block {
 			flush(i)
 			i++
 			prevBlank = true
+			tick = 0
 			continue
 		}
 
@@ -642,6 +658,13 @@ func Split(content string) []Block {
 		// lines while lines are indented to their content columns.
 		for len(lists) > 0 && ind < lists[len(lists)-1] {
 			lists = lists[:len(lists)-1]
+		}
+		if len(lists) == 0 && listHeading {
+			// The list ended: its own heading context goes with it.
+			restoreHeading = true
+			if len(buf) == 0 {
+				flush(i)
+			}
 		}
 		base := 0
 		if len(lists) > 0 {
@@ -662,6 +685,7 @@ func Split(content string) []Block {
 		// A fence opens at 0-3 spaces past its container's content column.
 		if ch, flen, _, isFence := parseFenceIndent(cont, 3); isFence && !wasInComment {
 			flush(i)
+			tick = 0
 			bufStart = i + 1
 			lists = append(lists, opened...)
 			fenceOuter, fenceBase = 0, len(el)-len(cont)
@@ -683,6 +707,7 @@ func Split(content string) []Block {
 		// after a blank line or a heading. Inside a list item it is a guess.
 		codeAt := base + 4
 		if prevBlank && len(buf) == 0 && ind >= codeAt && !wasInComment {
+			tick = 0
 			bufStart = i + 1
 			isCode = true
 			unsure = base > 0 || containerFence
@@ -700,7 +725,10 @@ func Split(content string) []Block {
 			continue
 		}
 
-		inComment = commentOpenAfter(inComment, line)
+		if len(buf) == 0 || paragraphBoundary(line) {
+			tick = 0 // a new paragraph: no code span carries into it
+		}
+		inComment, tick = commentOpenAfterIn(inComment, tick, line, func(n int) bool { return spans.later(lines, i, n) })
 
 		// A bare HTML comment delimiter is a block of its own, whatever
 		// precedes it, so removing a neighbouring paragraph never takes the
@@ -721,6 +749,10 @@ func Split(content string) []Block {
 			if base == 0 {
 				lists = lists[:0]
 			}
+			if base > 0 && !listHeading {
+				outerHeading, listHeading = heading, true
+			}
+			restoreHeading = false
 			heading = truncateRunes(stripped, maxContextRunes)
 			add(i+1, i+1, heading, KindHeading, false, lineUnsure || base > 0, line)
 			i++
@@ -729,12 +761,13 @@ func Split(content string) []Block {
 		}
 		prevBlank = false
 
-		breakLine := thematicBreakRe.MatchString(el)
+		// A thematic break (`- - -` too) ends the list items its
+		// indentation ends (already popped above), and no others.
+		breakLine := thematicBreakRe.MatchString(el[base:])
 		if breakLine {
-			lists = lists[:0] // a thematic break (`- - -` too) ends a list
 			// A spaced break (`- - -`, `* * *`) looks like a list item but
 			// isn't one: it is a block of its own.
-			if listItemRe.MatchString(el) {
+			if listItemRe.MatchString(el[base:]) {
 				flush(i)
 				add(i+1, i+1, heading, KindBlock, false, lineUnsure, strings.TrimRight(line, " \t"))
 				i++
@@ -747,7 +780,11 @@ func Split(content string) []Block {
 			flush(i)
 			bufStart = i + 1
 			buf = append(buf, line)
-			unsure = lineUnsure
+			// Content 4+ columns past the marker is indented code in the
+			// item: never prose an edit may touch.
+			codeItem := listed && indentOf(cont) >= 4
+			unsure = lineUnsure || codeItem
+			isCode = codeItem
 			inListItem = true
 			i++
 			continue
@@ -860,8 +897,19 @@ var (
 // given whether one was open before it. Inside a comment only `-->` counts
 // (HTML knows no code spans); outside, a `<!--` inside a code span is text.
 // A code span opened by a run of N backticks closes at the next run of
-// exactly N; with none, the run is literal text. One pass over the line.
+// exactly N; with none, the run is literal text. `<!-->` and `<!--->` are
+// complete (empty) comments. One pass over the line.
 func commentOpenAfter(open bool, line string) bool {
+	open, _ = commentOpenAfterIn(open, 0, line, nil)
+	return open
+}
+
+// commentOpenAfterIn is commentOpenAfter for a line of a paragraph whose
+// code spans may wrap: tick is the length of a backtick run an earlier line
+// opened and has not closed (0: none), and later(n) reports whether a later
+// line of the paragraph holds a run of n backticks to close one this line
+// opens. It returns the comment state and the tick carried to the next line.
+func commentOpenAfterIn(open bool, tick int, line string, later func(int) bool) (bool, int) {
 	type run struct{ start, end, next int } // next: index of the next run as long, or -1
 	var runs []run
 	for i := 0; i < len(line); {
@@ -885,11 +933,23 @@ func commentOpenAfter(open bool, line string) bool {
 		last[n] = k
 	}
 	pos, k, o := 0, 0, -1 // o: the next `<!--` at or after pos, once found
+	if open {
+		tick = 0
+	}
+	if tick > 0 {
+		// Inside a code span from an earlier line: it ends at the first run
+		// of exactly tick backticks; until then everything is code.
+		m := slices.IndexFunc(runs, func(r run) bool { return r.end-r.start == tick })
+		if m < 0 {
+			return false, tick
+		}
+		pos, k, tick = runs[m].end, m+1, 0
+	}
 	for pos < len(line) {
 		if open {
 			i := strings.Index(line[pos:], "-->")
 			if i < 0 {
-				return true
+				return true, 0
 			}
 			pos, open = pos+i+3, false
 			continue
@@ -897,9 +957,10 @@ func commentOpenAfter(open bool, line string) bool {
 		if o < pos {
 			i := strings.Index(line[pos:], "<!--")
 			if i < 0 {
-				return false
+				o = len(line) // none: only unclosed runs matter now
+			} else {
+				o = pos + i
 			}
-			o = pos + i
 		}
 		for k < len(runs) && runs[k].start < pos {
 			k++
@@ -907,13 +968,73 @@ func commentOpenAfter(open bool, line string) bool {
 		switch {
 		case k < len(runs) && runs[k].start < o && runs[k].next >= 0:
 			pos, k = runs[runs[k].next].end, runs[k].next+1
+		case k < len(runs) && runs[k].start < o && later != nil && later(runs[k].end-runs[k].start):
+			// Closed on a later line of the paragraph: the rest is code.
+			return false, runs[k].end - runs[k].start
 		case k < len(runs) && runs[k].start < o:
 			pos = runs[k].end // no closer: a literal run
+		case o >= len(line):
+			return false, 0
+		case strings.HasPrefix(line[o+4:], ">"):
+			pos = o + 5 // `<!-->`: a complete comment
+		case strings.HasPrefix(line[o+4:], "->"):
+			pos = o + 6 // `<!--->`: a complete comment
 		default:
 			pos, open = o+4, true
 		}
 	}
-	return open
+	return open, 0
+}
+
+// spanIndex answers, for the lines of the paragraph being split, which
+// backtick run lengths appear on a line after a given one. It is computed
+// once per paragraph, from the first line that asks, so the scan stays
+// linear.
+type spanIndex struct {
+	start, end int         // lines[start:end] indexed
+	last       map[int]int // run length -> last line holding it
+}
+
+// later reports whether a line after i, in i's paragraph, has a run of
+// exactly n backticks.
+func (s *spanIndex) later(lines []string, i, n int) bool {
+	if s.last == nil || i < s.start || i >= s.end {
+		s.start, s.last = i, map[int]int{}
+		s.end = i + 1
+		for s.end < len(lines) && !paragraphBoundary(lines[s.end]) {
+			s.end++
+		}
+		for l := i + 1; l < s.end; l++ {
+			line := lines[l]
+			for p := 0; p < len(line); {
+				if line[p] != '`' {
+					p++
+					continue
+				}
+				q := p
+				for q < len(line) && line[q] == '`' {
+					q++
+				}
+				s.last[q-p] = l
+				p = q
+			}
+		}
+	}
+	m, ok := s.last[n]
+	return ok && m > i
+}
+
+// paragraphBoundary reports a line that does not continue a paragraph's
+// text: blank, a heading, fence, thematic break, list item, blockquote or
+// bare comment delimiter. Code spans never wrap across one.
+func paragraphBoundary(line string) bool {
+	el := expandIndent(line)
+	t := trimWS(el)
+	if t == "" || headingRe.MatchString(el) || thematicBreakRe.MatchString(el) || listItemRe.MatchString(el) || commentDelimRe.MatchString(t) || strings.HasPrefix(t, ">") {
+		return true
+	}
+	_, _, _, ok := parseFenceIndent(el, 3)
+	return ok
 }
 
 // UnbalancedComment reports whether text holds an HTML comment delimiter
@@ -929,6 +1050,9 @@ func UnbalancedComment(text string) bool {
 			return open
 		case !open && (o < 0 || (c >= 0 && c < o)):
 			return true // a closer with no opener
+		case !open && (strings.HasPrefix(rest[o+4:], ">") || strings.HasPrefix(rest[o+4:], "->")):
+			rest = rest[o+4:] // `<!-->`, `<!--->`: complete comments
+			rest = rest[strings.IndexByte(rest, '>')+1:]
 		case !open:
 			open, rest = true, rest[o+4:]
 		case c < 0:
