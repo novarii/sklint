@@ -9,6 +9,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/novarii/sklint/internal/upstream"
 )
 
 // captureStdout runs fn with os.Stdout redirected and returns what it wrote.
@@ -149,5 +151,23 @@ func TestScanSymlinkPolicy(t *testing.T) {
 	}
 	if !strings.Contains(stderr, "sklint: following "+filepath.Join(skills, "ext")+" -> ") || !strings.Contains(stderr, "(outside the scanned directory)") {
 		t.Fatalf("no follow note:\n%s", stderr)
+	}
+}
+
+func TestLintRefusesOversizedFile(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "SKILL.md")
+	if err := os.WriteFile(p, []byte(strings.Repeat("a", upstream.MaxSkillBytes+1)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readSkillFile(p); err == nil || !strings.Contains(err.Error(), "larger than") {
+		t.Fatalf("got %v", err)
+	}
+	t.Setenv("SKLINT_CACHE_DIR", t.TempDir())
+	var err error
+	captureStdout(t, func() {
+		err = runLint([]string{"--provider", "typesafe", "--api-key", "k", "--base-url", "http://127.0.0.1:1", p}, false)
+	})
+	if err == nil || !strings.Contains(err.Error(), "larger than") {
+		t.Fatalf("lint accepted an oversized file: %v", err)
 	}
 }

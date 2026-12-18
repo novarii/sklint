@@ -343,3 +343,13 @@ func TestRound4SplitterCases(t *testing.T) {
 		t.Fatalf("tail not trimmed: %q", got[:20])
 	}
 }
+
+func TestSplitStopsPastMaxBlocks(t *testing.T) {
+	doc := strings.Repeat("word\n\n", markdown.MaxBlocks*3)
+	if got := len(markdown.Split(doc)); got != markdown.MaxBlocks+1 {
+		t.Fatalf("got %d blocks", got)
+	}
+	if got := len(markdown.Split(strings.Repeat("word\n\n", markdown.MaxBlocks))); got != markdown.MaxBlocks {
+		t.Fatalf("at the cap: %d", got)
+	}
+}

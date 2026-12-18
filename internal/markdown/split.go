@@ -251,6 +251,11 @@ var (
 	listItemRe = regexp.MustCompile(`^ {0,3}(?:[-*+]|\d{1,9}[.)])[ \t]`)
 )
 
+// MaxBlocks caps the blocks Split returns. A longer document comes back with
+// MaxBlocks+1 blocks (the rest unsplit), which callers must refuse: nothing
+// past the cap is ever allocated or judged.
+const MaxBlocks = 10000
+
 // Split deterministically divides a SKILL.md document into frontmatter, headings,
 // fenced code blocks, paragraphs, and individual top-level list items so surgical
 // stripping never damages sibling list items or code blocks.
@@ -267,6 +272,9 @@ func Split(content string) []Block {
 	var meta SkillMeta
 	// add appends a block carrying the skill's name and description.
 	add := func(start, end int, heading string, kind BlockKind, code bool, text string) {
+		if len(blocks) > MaxBlocks {
+			return
+		}
 		blocks = append(blocks, Block{
 			Index:            len(blocks),
 			StartLine:        start,
@@ -317,7 +325,7 @@ func Split(content string) []Block {
 		buf = buf[:0]
 	}
 
-	for i < n {
+	for i < n && len(blocks) <= MaxBlocks {
 		line := lines[i]
 		stripped := strings.TrimSpace(line)
 		ind := indentOf(line)

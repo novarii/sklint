@@ -477,9 +477,6 @@ func countLines(s string) int {
 	return strings.Count(s, "\n") + 1
 }
 
-// maxJudgedBlocks caps one document's model calls.
-const maxJudgedBlocks = 10000
-
 // analyzeContent judges a document and sanitizes it. When edits change the
 // document, the result is split and judged again (cheaply, from cache) until
 // it is stable: blocks joined or re-parented by a removal, or frontmatter
@@ -536,8 +533,8 @@ func analyzeContent(ctx context.Context, label, source string, opts circuit.Opti
 func analyzeOnce(ctx context.Context, label, source string, opts circuit.Options, content string, j judge.Judge, store *cache.Store, sem chan struct{}, noCache bool) (render.Report, error) {
 	t0 := time.Now()
 	blocks := markdown.Split(content)
-	if len(blocks) > maxJudgedBlocks {
-		return render.Report{}, fmt.Errorf("%d blocks is more than the %d sklint judges in one document; refusing", len(blocks), maxJudgedBlocks)
+	if len(blocks) > markdown.MaxBlocks {
+		return render.Report{}, fmt.Errorf("more than the %d blocks sklint judges in one document; refusing", markdown.MaxBlocks)
 	}
 	results, cacheHits, netReqs, err := judgeBlocks(ctx, blocks, opts, j, store, sem, noCache)
 	if err != nil {
@@ -757,7 +754,11 @@ func runLint(args []string, stripMode bool) error {
 	sem := cf.semaphore()
 	store := cache.New("")
 
-	// Evaluate all files concurrently over the shared HTTP/2 pool & semaphore.
+	// Evaluate files concurrently over the shared HTTP/2 pool & semaphore.
+	// docs bounds how many files are loaded at once (as many as blocks may be
+	// judged at once); it is its own channel because a document holding a
+	// block slot while it waits for block slots could deadlock.
+	docs := cf.semaphore()
 	reports := make([]render.Report, len(files))
 	errs := make([]error, len(files))
 	var wg sync.WaitGroup
@@ -765,7 +766,9 @@ func runLint(args []string, stripMode bool) error {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			raw, err := os.ReadFile(path)
+			docs <- struct{}{}
+			defer func() { <-docs }()
+			raw, err := readSkillFile(path)
 			if err != nil {
 				errs[i] = err
 				return
@@ -856,6 +859,24 @@ func runLint(args []string, stripMode bool) error {
 		return errors.New(strings.Join(blockRefusals, "; "))
 	}
 	return nil
+}
+
+// readSkillFile reads a local skill, refusing one larger than an upstream
+// fetch may be.
+func readSkillFile(path string) ([]byte, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	raw, err := io.ReadAll(io.LimitReader(f, upstream.MaxSkillBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(raw) > upstream.MaxSkillBytes {
+		return nil, fmt.Errorf("larger than %d bytes; refusing", upstream.MaxSkillBytes)
+	}
+	return raw, nil
 }
 
 // writeSanitized writes a strip result to dest. In place, the input must
