@@ -753,6 +753,8 @@ func runLint(args []string, stripMode bool) error {
 	}
 	sem := cf.semaphore()
 	store := cache.New("")
+	// Best effort: without a readable lockfile, rewrites are just reviewed.
+	lf, _ := upstream.LoadLockfile(cf.lockfile)
 
 	// Evaluate files concurrently over the shared HTTP/2 pool & semaphore.
 	// docs bounds how many files are loaded at once (as many as blocks may be
@@ -776,6 +778,10 @@ func runLint(args []string, stripMode bool) error {
 			opts := circuit.Options{Mode: mode, DestPath: absOrSame(path)}
 			if outFile != "" {
 				opts.DestPath = absOrSame(outFile)
+			} else if lf != nil {
+				// A tracked install: its own sklint rewrite is recognised by
+				// the lockfile entry, exactly as update would.
+				opts.DestPath, opts.Name, opts.SourceURL = trackedOptions(lf, path, opts.DestPath)
 			}
 			reports[i], errs[i] = analyzeContent(context.Background(), labelForPath(path), path, opts, string(raw), j, store, sem, cf.noCache)
 		}()
@@ -955,6 +961,18 @@ func canonical(p string) string {
 	}
 }
 
+// trackedOptions finds the lockfile entry installed at path and returns the
+// destination (as recorded), name and source URL its rewrites carry. An
+// untracked file keeps dest and gets no source: its rewrites are reviewed.
+func trackedOptions(lf *upstream.Lockfile, path, dest string) (string, string, string) {
+	for n, e := range lf.Skills {
+		if d := upstream.ExpandPath(e.Dest); sameFile(d, path) {
+			return e.Dest, trackedName(n, d), e.URL
+		}
+	}
+	return dest, "", ""
+}
+
 // trackedName is the --name a rewritten update command must carry: none when
 // the default (the skill's directory name) already is the lockfile name.
 func trackedName(name, dest string) string {
@@ -1117,7 +1135,7 @@ func runPull(args []string) error {
 	if err != nil {
 		return err
 	}
-	opts := circuit.Options{Mode: mode, DestPath: outPath, Name: trackedName(name, dest)}
+	opts := circuit.Options{Mode: mode, DestPath: outPath, Name: trackedName(name, dest), SourceURL: rawURL}
 	rep, err := analyzeContent(ctx, name, upstream.Redact(rawURL), opts, content, j, cache.New(""), cf.semaphore(), cf.noCache)
 	if err != nil {
 		return err
@@ -1265,7 +1283,7 @@ func runUpdate(args []string) error {
 			reports = append(reports, j.errorReport(name, source, err.Error()))
 			continue
 		}
-		opts := circuit.Options{Mode: mode, DestPath: entry.Dest, Name: trackedName(name, dest)}
+		opts := circuit.Options{Mode: mode, DestPath: entry.Dest, Name: trackedName(name, dest), SourceURL: entry.URL}
 		rep, err := analyzeContent(ctx, name, source, opts, content, j, store, sem, cf.noCache)
 		if err != nil {
 			recordAndPrintFailure(name, err)

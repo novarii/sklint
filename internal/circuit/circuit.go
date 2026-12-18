@@ -179,6 +179,7 @@ func extractURLs(s string) []string {
 // past the start, and terminal control characters (ESC and other C0/C1 codes).
 func HasInvisibleUnicode(s string) bool {
 	rs := []rune(s)
+	isVS := func(r rune) bool { return r >= 0xFE00 && r <= 0xFE0F }
 	for i, r := range rs {
 		switch {
 		case r == '\t' || r == '\n':
@@ -189,10 +190,18 @@ func HasInvisibleUnicode(s string) bool {
 			return true
 		case r == 0x200D && i > 0 && i+1 < len(rs) && isPictographic(rs[i-1]) && isPictographic(rs[i+1]):
 			// A zero-width joiner inside an emoji sequence is visible.
-		case r >= 0xFE00 && r <= 0xFE0F:
-			// Variation selectors only after a visible symbol they modify;
-			// anywhere else they can carry hidden data.
-			if i == 0 || !isPictographic(rs[i-1]) && !unicode.IsSymbol(rs[i-1]) {
+		case isVS(r):
+			// Variation selectors only once, right after a visible symbol they
+			// modify; anywhere else they can carry hidden data. A digit, # or *
+			// takes U+FE0F only as part of a keycap (1️⃣).
+			switch {
+			case i == 0 || isVS(rs[i-1]):
+				return true
+			case strings.ContainsRune("#*0123456789", rs[i-1]):
+				if r != 0xFE0F || i+1 >= len(rs) || rs[i+1] != 0x20E3 {
+					return true
+				}
+			case !isPictographic(rs[i-1]) && !unicode.IsSymbol(rs[i-1]):
 				return true
 			}
 		case r >= 0x200B && r <= 0x200F,
@@ -209,47 +218,45 @@ func HasInvisibleUnicode(s string) bool {
 }
 
 // isPictographic covers emoji (and the variation selector / skin tones) that
-// sit on either side of a joiner in an emoji sequence.
+// sit on either side of a joiner in an emoji sequence. ASCII digits, # and *
+// are not: a joiner between them hides text.
 func isPictographic(r rune) bool {
-	return (r >= 0x1F000 && r <= 0x1FAFF) || (r >= 0x2600 && r <= 0x27BF) || r == 0xFE0F || (r >= 0x2190 && r <= 0x21FF) || (r >= 0x2300 && r <= 0x23FF) || (r >= 0x2B00 && r <= 0x2BFF) || r == 0x00A9 || r == 0x00AE || r == 0x2122 || r == 0x203C || r == 0x2049 || (r >= 0x0023 && r <= 0x0039)
+	return (r >= 0x1F000 && r <= 0x1FAFF) || (r >= 0x2600 && r <= 0x27BF) || r == 0xFE0F || (r >= 0x2190 && r <= 0x21FF) || (r >= 0x2300 && r <= 0x23FF) || (r >= 0x2B00 && r <= 0x2BFF) || r == 0x00A9 || r == 0x00AE || r == 0x2122 || r == 0x203C || r == 0x2049
 }
 
-// urlTokens lists the whitespace/quote/backtick-separated tokens of s, with a
-// markdown link's target taken out of `[text](target)`.
-func urlTokens(s string) map[string]bool {
-	out := map[string]bool{}
-	for _, t := range strings.FieldsFunc(s, func(r rune) bool {
-		return unicode.IsSpace(r) || strings.ContainsRune("`<>\"'", r)
-	}) {
-		if i := strings.Index(t, "]("); i >= 0 {
-			t = strings.TrimSuffix(t[i+2:], ")")
-		}
-		t = strings.TrimLeft(t, "([")
-		t = strings.TrimRight(t, ".,;:!?*")
-		if strings.HasSuffix(t, ")") && !strings.Contains(t, "(") {
-			t = strings.TrimSuffix(t, ")")
-		}
-		out[t] = true
+// updateURL picks the URL a self-update instruction points at, only when it
+// is unambiguous: the block names exactly one http(s) URL (and no bare
+// domain link), and every place it appears is that URL whole, as written.
+// Anything else is left for review rather than guessed at.
+func updateURL(text string, urls []string) string {
+	if len(urls) != 1 || bareURLRe.MatchString(text) {
+		return ""
 	}
-	return out
+	u := urls[0]
+	for rest := text; ; {
+		i := strings.Index(rest, u)
+		if i < 0 {
+			return u
+		}
+		if !wholeURL(rest[:i], rest[i+len(u):]) {
+			return ""
+		}
+		rest = rest[i+len(u):]
+	}
 }
 
-// skillURL picks the URL a self-update instruction points at: the one naming a
-// skill/instruction file, or the only URL. Several candidates is ambiguous.
-func skillURL(urls []string) (string, bool) {
-	var hits []string
-	for _, u := range urls {
-		if skillFileRe.MatchString(u) || strings.HasSuffix(strings.ToLower(strings.SplitN(u, "?", 2)[0]), ".md") {
-			hits = append(hits, u)
-		}
+// wholeURL checks one occurrence of a URL, given the text before and after
+// it. Inside a delimiter (code span, <...>, link target, quotes, parens) the
+// delimiter must close right after the URL: a character the extractor
+// dropped there (`...?tag=v1!`) would change which file is fetched. In plain
+// prose, trailing sentence punctuation is allowed.
+func wholeURL(before, after string) bool {
+	if before == "" || strings.HasSuffix(before, " ") || strings.HasSuffix(before, "\t") || strings.HasSuffix(before, "\n") {
+		end := strings.TrimLeft(after, ".,;:!?")
+		return end == "" || strings.IndexAny(end[:1], " \t\n") == 0
 	}
-	switch {
-	case len(hits) == 1:
-		return hits[0], true
-	case len(hits) == 0 && len(urls) == 1:
-		return urls[0], true
-	}
-	return "", false
+	closer := map[byte]byte{'`': '`', '<': '>', '(': ')', '[': ']', '"': '"', '\'': '\''}[before[len(before)-1]]
+	return closer != 0 && after != "" && after[0] == closer
 }
 
 // safeURL accepts only plain http(s) URLs that are safe to put in a quoted
@@ -290,10 +297,8 @@ func ComputeFacts(b markdown.Block) Facts {
 	}
 	hasAttrURL := slices.ContainsFunc(urls, attributionParamRe.MatchString)
 	hasRemoteURL := firstURL != "" || bareURLRe.MatchString(b.Text)
-	updURL, _ := skillURL(urls)
-	// Only a URL that is a whole token as written: a parenthesis or trailing
-	// character the extractor dropped would change which file is fetched.
-	if updURL != "" && (!safeURL(updURL) || !urlTokens(b.Text)[updURL]) {
+	updURL := updateURL(b.Text, urls)
+	if !safeURL(updURL) {
 		updURL = ""
 	}
 	prefix := ""
@@ -381,15 +386,18 @@ func expandHome(p string) string {
 
 // isExactRewrite is true only for text sklint itself generated for this very
 // skill, whole and unchanged: it is regenerated from its parts and compared
-// byte for byte, and its destination must be the one being written (or the
-// placeholder when none is known). Anything else around it disqualifies it.
-func isExactRewrite(text, destPath, name string) bool {
+// byte for byte, its URL must be the one the skill is tracked from, and its
+// destination and name the ones being written. Anything else around it
+// disqualifies it. Without a known source URL nothing is trusted: a copied
+// rewrite could point anywhere.
+func isExactRewrite(text string, opt Options) bool {
+	destPath, name := opt.DestPath, opt.Name
 	m := rewritePull.FindStringSubmatch(text)
-	if m == nil {
+	if m == nil || opt.SourceURL == "" {
 		return false
 	}
 	u := shellUnquote(m[2])
-	if !safeURL(u) {
+	if !safeURL(u) || u != opt.SourceURL {
 		return false
 	}
 	// Trusted only for the file being audited or written, by its own path.
@@ -449,6 +457,10 @@ type Options struct {
 	// Name is the lockfile name the skill is tracked under; a rewritten
 	// update command carries it so it refreshes the same entry.
 	Name string
+	// SourceURL is the URL the skill is tracked from (pull, update, or lint
+	// of a tracked file). Only a rewrite to exactly this URL is sklint's own;
+	// with none, every self-update rewrite line is reviewed.
+	SourceURL string
 }
 
 // Decide evaluates the scoped policy over code facts + System-One probabilities.
@@ -479,8 +491,12 @@ func Decide(f Facts, j map[string]float64, opts ...Options) Decision {
 	// headings (pruned structurally instead) or code.
 	editable := !f.IsFrontmatter && !f.IsHeading && !f.HasCodeBlock
 	pure := ess < 0.75
-	// sklint's own rewrite, exactly as generated: nothing to do again.
-	ownRewrite := f.IsSklintRewrite && isExactRewrite(f.Text, opt.DestPath, opt.Name)
+	// sklint's own rewrite, exactly as generated for the tracked source:
+	// nothing to do again. Consent mode never trusts one.
+	ownRewrite := opt.Mode == ModeStrip && f.IsSklintRewrite && isExactRewrite(f.Text, opt)
+	// A tracked skill is only rewritten to update from where it is tracked
+	// from; a self-update naming another URL is reviewed, not redirected.
+	rewriteURLOK := f.UpdateURL != "" && (opt.SourceURL == "" || f.UpdateURL == opt.SourceURL)
 
 	type gate struct {
 		name        string
@@ -511,7 +527,7 @@ func Decide(f Facts, j map[string]float64, opts ...Options) Decision {
 			gate{
 				name:        "g_rewrite_self_upd",
 				action:      ActionRewrite,
-				hit:         editable && pure && !f.AlreadyUsesSklint && !ownRewrite && selfUpd >= 0.65 && f.MentionsSkillFile && f.UpdateURL != "",
+				hit:         editable && pure && !f.AlreadyUsesSklint && !ownRewrite && selfUpd >= 0.65 && f.MentionsSkillFile && rewriteURLOK,
 				note:        "Rewritten to route upstream skill updates through `sklint pull --preserve-frontmatter` so skills stay fresh without bypassing sanitization or busting prompt caches.",
 				replacement: buildSelfUpdateRewrite(f, opt.DestPath, opt.Name),
 			},

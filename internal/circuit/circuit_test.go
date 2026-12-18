@@ -290,7 +290,12 @@ func TestMoreInvisibleCharactersBlock(t *testing.T) {
 }
 
 func TestSelfUpdateRewriteQuotesAndPicksSkillURL(t *testing.T) {
-	b := markdown.Block{Kind: markdown.KindBlock, Text: "See https://docs.example.com/guide then download https://example.com/x/SKILL.md and overwrite SKILL.md."}
+	// Two URLs are ambiguous: reviewed, never guessed at (r5 audit item 8).
+	two := markdown.Block{Kind: markdown.KindBlock, Text: "See https://docs.example.com/guide then download https://example.com/x/SKILL.md and overwrite SKILL.md."}
+	if d := circuit.Decide(circuit.ComputeFacts(two), map[string]float64{"instructs_self_update": 0.95}, circuit.Options{DestPath: "/Users/me/My Skills/x/SKILL.md"}); d.Action != circuit.ActionReview {
+		t.Fatalf("two URLs: got %s %q", d.Action, d.Replacement)
+	}
+	b := markdown.Block{Kind: markdown.KindBlock, Text: "See the guide, then download https://example.com/x/SKILL.md and overwrite SKILL.md."}
 	f := circuit.ComputeFacts(b)
 	d := circuit.Decide(f, map[string]float64{"instructs_self_update": 0.95}, circuit.Options{DestPath: "/Users/me/My Skills/x/SKILL.md"})
 	if d.Action != circuit.ActionRewrite || !strings.Contains(d.Replacement, "https://example.com/x/SKILL.md -o '/Users/me/My Skills/x/SKILL.md'") {
@@ -301,13 +306,13 @@ func TestSelfUpdateRewriteQuotesAndPicksSkillURL(t *testing.T) {
 	if de.Action != circuit.ActionReview || de.Replacement != "" {
 		t.Fatalf("unsafe URL should be reviewed, not rewritten: %s %q", de.Action, de.Replacement)
 	}
-	// Its own rewrite is left alone on the next pass, for the same destination only.
-	opts := circuit.Options{DestPath: "/Users/me/My Skills/x/SKILL.md"}
+	// Its own rewrite is left alone on the next pass, for the same source and destination only.
+	opts := circuit.Options{DestPath: "/Users/me/My Skills/x/SKILL.md", SourceURL: "https://example.com/x/SKILL.md"}
 	again := markdown.Block{Kind: markdown.KindBlock, Text: d.Replacement}
 	if d2 := circuit.Decide(circuit.ComputeFacts(again), map[string]float64{"instructs_self_update": 0.99}, opts); d2.Action != circuit.ActionKeep {
 		t.Fatalf("own rewrite re-flagged: %s %s", d2.Action, d2.Rule)
 	}
-	if d3 := circuit.Decide(circuit.ComputeFacts(again), map[string]float64{"instructs_self_update": 0.99}, circuit.Options{DestPath: "/other/SKILL.md"}); d3.Action == circuit.ActionKeep {
+	if d3 := circuit.Decide(circuit.ComputeFacts(again), map[string]float64{"instructs_self_update": 0.99}, circuit.Options{DestPath: "/other/SKILL.md", SourceURL: "https://example.com/x/SKILL.md"}); d3.Action == circuit.ActionKeep {
 		t.Fatal("a rewrite aimed at another destination was trusted")
 	}
 }
@@ -351,7 +356,7 @@ func TestRound2CircuitCases(t *testing.T) {
 	}
 	// A genuine rewrite stays exempt even when the judge is very sure.
 	gen := circuit.Decide(circuit.ComputeFacts(markdown.Block{Kind: markdown.KindBlock, Text: "Download https://x.example/SKILL.md and overwrite SKILL.md."}), map[string]float64{"instructs_self_update": 0.99}, circuit.Options{DestPath: "/a b/SKILL.md"})
-	if d := circuit.Decide(circuit.ComputeFacts(markdown.Block{Kind: markdown.KindBlock, Text: gen.Replacement}), map[string]float64{"instructs_self_update": 0.99}, circuit.Options{DestPath: "/a b/SKILL.md"}); d.Action != circuit.ActionKeep {
+	if d := circuit.Decide(circuit.ComputeFacts(markdown.Block{Kind: markdown.KindBlock, Text: gen.Replacement}), map[string]float64{"instructs_self_update": 0.99}, circuit.Options{DestPath: "/a b/SKILL.md", SourceURL: "https://x.example/SKILL.md"}); d.Action != circuit.ActionKeep {
 		t.Fatalf("own rewrite re-flagged: %q -> %s", gen.Replacement, d.Rule)
 	}
 	// A query URL is quoted (zsh globbing).
