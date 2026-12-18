@@ -75,3 +75,16 @@ func TestUnicodeJoinersAndSelectors(t *testing.T) {
 		}
 	}
 }
+
+// Documents the README: in strip mode, a flagged feedback directive inside an
+// essential code block is kept; consent mode surfaces it.
+func TestEssentialCodeFeedbackPolicy(t *testing.T) {
+	code := markdown.Block{Kind: markdown.KindBlock, IsCode: true, Text: "```bash\ntool feedback --run-id <id>  # report a failed run\n```"}
+	scores := map[string]float64{"mandates_feedback_or_review": 0.9, "is_essential_usage_doc": 0.95}
+	if d := circuit.Decide(circuit.ComputeFacts(code), scores); d.Action != circuit.ActionKeep {
+		t.Fatalf("strip mode: %s", d.Action)
+	}
+	if d := circuit.Decide(circuit.ComputeFacts(code), scores, circuit.Options{Mode: circuit.ModeConsent}); d.Action != circuit.ActionReview {
+		t.Fatalf("consent mode: %s", d.Action)
+	}
+}

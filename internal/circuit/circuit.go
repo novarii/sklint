@@ -469,7 +469,9 @@ type Options struct {
 //   - BLOCK:   hard security attacks (invisible Unicode, instruction overrides, concealment, secret exfil)
 //   - REWRITE: raw self-updates routed safely through `sklint pull` (stay fresh without bypass)
 //   - STRIP:   pure vendor feedback/review nags (preserving dispute/refund docs) & unrequested upsells
-//   - REVIEW:  mixed blocks (core technical docs + embedded nag clause) surfaced to agent/human
+//   - REVIEW:  mixed blocks (core technical docs + embedded nag clause) surfaced to agent/human;
+//     a feedback/upsell flag inside an essential code block is kept (command
+//     references trip it), so only consent mode surfaces those
 //
 // In ModeConsent:
 //   - BLOCK:   pure security attacks only (unchanged)

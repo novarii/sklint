@@ -16,7 +16,7 @@ Vendor-maintained `SKILL.md` files go stale if you fork them manually, but letti
      - `mandates_feedback_or_review` — vendor feedback/review/rating/bug-report nags
      - `pitches_other_vendor_products` — unrequested vendor skill/product upsells or referral links
      - `is_essential_usage_doc` — distinguishes pure spam (`STRIP`) from mixed technical/error docs (`REVIEW`)
-  3. **Code** executes exact line-range edits — untouched lines stay byte-for-byte identical (line endings included), and mixed doc+nag blocks are surfaced as `REVIEW` for the calling agent/human instead of running a second generative LLM. Every heading and sentence is judged; only wordless structure (rules, bare list markers, table separators) skips the model.
+  3. **Code** executes exact line-range edits — untouched lines stay byte-for-byte identical (line endings included), and mixed doc+nag prose is surfaced as `REVIEW` for the calling agent/human instead of running a second generative LLM (in strip mode, a feedback nag or upsell flagged inside an essential code block is kept as is — see Policy Modes). Every heading and sentence is judged; only wordless structure (rules, bare list markers, table separators) skips the model.
   4. **Fail closed:** a model response missing any answer, or with an out-of-range probability, is an error — never a silent "clean". What `pull`/`update` write is exactly the document that was judged, preserved frontmatter included.
 
 ## Policy Modes
@@ -27,7 +27,7 @@ Switch modes instantaneously over the same cached probabilities (zero extra API 
   - `BLOCK` — hard stop (hidden zero-width/bidi/tag Unicode or terminal escape characters, instruction override, concealment, secret exfiltration) — in any block, headings and frontmatter included. Refuses to write on `pull`, `update`, and `strip -w`.
   - `REWRITE` — raw self-update instructions rewritten to `sklint pull --preserve-frontmatter <url> -o <dest>` so skills stay fresh without bypassing sanitization.
   - `STRIP` — surgical line deletion for pure vendor spam (feedback/review nags while preserving dispute/refund docs; extra-skill upsells and referral footers).
-  - `REVIEW` — mixed blocks (real technical/error docs with an embedded nag clause) kept intact and surfaced with exact lines for the calling agent/human to trim.
+  - `REVIEW` — mixed prose blocks (real technical/error docs with an embedded nag clause) kept intact and surfaced with exact lines for the calling agent/human to trim. Exception: a feedback/review directive inside an essential code block (a command reference that merely mentions `feedback`), or a pitch in a fenced reference to the tool's own commands, is kept without a finding — use `--mode consent` to surface every flagged directive, code included.
 - **`--mode consent`** *(alias `warn`)*:
   - `BLOCK` **pure attacks only**. Never auto-strips or rewrites anything else — surfaces self-updates, feedback/telemetry, and upsells as `REVIEW` so the agent gets user consent first.
 
