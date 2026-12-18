@@ -1039,6 +1039,24 @@ func emptied(rep render.Report) bool {
 	return strings.TrimSpace(rep.AfterMD) == "" && strings.TrimSpace(rep.Input) != ""
 }
 
+// checkInstall is the one side-effect-free check every install makes before
+// writing (pull, update and strip -w/-o; dry runs too): input is the judged
+// document, after its sanitized form, dest the file it would replace. It
+// refuses a result sanitizing emptied, one reduced to frontmatter and
+// structure, and one with no content that would replace a skill with some.
+func checkInstall(input, after, dest string) error {
+	if strings.TrimSpace(after) == "" && strings.TrimSpace(input) != "" {
+		return errEmptied
+	}
+	if bodyEmpty(after) && !bodyEmpty(input) {
+		return errors.New("sanitizing left only frontmatter and structure (rules, empty headings, bare markers); refusing to write it")
+	}
+	if cur, err := readSkillFile(dest); err == nil && bodyEmpty(after) && !bodyEmpty(string(cur)) {
+		return fmt.Errorf("the result has no content outside its frontmatter; refusing to replace %s", dest)
+	}
+	return nil
+}
+
 // sanitizedWrite is one strip result to write: the physical input and
 // destination paths, the destination as shown, and (for -o) the digest the
 // destination had before judging.
@@ -1050,11 +1068,8 @@ type sanitizedWrite struct {
 // writeSanitized writes a strip result. In place, the input must still be
 // what was judged; with -o, the destination must still hold what it did.
 func writeSanitized(w sanitizedWrite, rep render.Report) error {
-	if emptied(rep) {
-		return errEmptied
-	}
-	if bodyEmpty(rep.AfterMD) && !bodyEmpty(rep.Input) {
-		return errors.New("sanitizing left only structure (rules, empty headings, bare markers); refusing to write it")
+	if err := checkInstall(rep.Input, rep.AfterMD, w.dest); err != nil {
+		return err
 	}
 	if w.inPlace {
 		if cur, err := readSkillFile(w.input); err != nil || string(cur) != rep.Input {
@@ -1362,10 +1377,8 @@ func runPull(args []string) error {
 	if err := checkDest(dest); err != nil {
 		return err
 	}
-	if !dryRun {
-		if err := checkLock(lf); err != nil {
-			return err
-		}
+	if err := checkLock(lf); err != nil {
+		return err
 	}
 	// What the destination and its lockfile entry hold before anything is
 	// fetched: the commit refuses if either changes meanwhile.
@@ -1392,14 +1405,14 @@ func runPull(args []string) error {
 	}
 	var written bool
 	var installErr error
-	switch {
-	case rep.Counts["BLOCK"] > 0 || dryRun:
-	case emptied(rep):
-		installErr = errEmptied
-	default:
+	if rep.Counts["BLOCK"] == 0 {
+		installErr = checkInstall(content, rep.AfterMD, dest)
+	}
+	if rep.Counts["BLOCK"] == 0 && installErr == nil && !dryRun {
 		written, installErr = commitSkill(skillCommit{
 			lockPath: cf.lockfile,
 			name:     name,
+			input:    content,
 			entry:    lockEntry(rawURL, outPath, fetched, rep.AfterMD, policyID(mode, j)),
 			dest:     dest,
 			before:   before,
@@ -1426,11 +1439,11 @@ func runPull(args []string) error {
 	if rep.Counts["BLOCK"] > 0 {
 		return cf.blockError(fmt.Sprintf("refusing to write %s: %d BLOCK finding(s) detected", dest, rep.Counts["BLOCK"]))
 	}
-	if dryRun {
-		return nil
-	}
 	if installErr != nil {
 		return installErr
+	}
+	if dryRun {
+		return nil
 	}
 	if written {
 		status(cf, "saved clean skill -> %s (tracked in %s)", dest, cf.lockfile)
@@ -1596,16 +1609,16 @@ func runUpdate(args []string) error {
 			fmt.Fprintf(os.Stderr, "SKIPPED %s: %d BLOCK finding(s); the installed copy was left as is\n", render.Safe(name), rep.Counts["BLOCK"])
 			continue
 		}
-		if dryRun {
-			continue
-		}
 		// The report tells what was installed.
 		installFailed := func(err error) {
 			reports[len(reports)-1].InstallError = err.Error()
 			recordAndPrintFailure(name, err)
 		}
-		if emptied(rep) {
-			installFailed(errEmptied)
+		if err := checkInstall(content, rep.AfterMD, dest); err != nil {
+			installFailed(err)
+			continue
+		}
+		if dryRun {
 			continue
 		}
 		// Refuse when the entry changed since this run read it (a concurrent
@@ -1619,6 +1632,7 @@ func runUpdate(args []string) error {
 		written, err := commitSkill(skillCommit{
 			lockPath: cf.lockfile,
 			name:     name,
+			input:    content,
 			entry:    lockEntry(entry.URL, entry.Dest, fetched, rep.AfterMD, policy),
 			dest:     dest,
 			before:   before,
@@ -1673,6 +1687,7 @@ type skillCommit struct {
 	entry    upstream.LockEntry // its new entry (UpdatedAt is set on commit)
 	dest     string             // expanded destination path
 	before   string             // fileDigest(dest) from before judging
+	input    string             // the document that was judged
 	content  string             // the sanitized SKILL.md to write
 	command  string             // "pull" or "update", for the re-run hint
 	// verify re-checks the freshly loaded lockfile under the lock.
@@ -1715,9 +1730,9 @@ func commitSkill(c skillCommit) (bool, error) {
 	if err != nil {
 		return false, fmt.Errorf("can't read %s to be able to restore it if the lockfile can't be saved; not written: %w", dest, err)
 	}
-	// Upstream emptied to its frontmatter never replaces a skill with a body.
-	if cur, err := readSkillFile(dest); err == nil && bodyEmpty(c.content) && !bodyEmpty(string(cur)) {
-		return false, fmt.Errorf("upstream has no content outside its frontmatter; refusing to replace %s", dest)
+	// Checked again under the lock, against the file as it is now.
+	if err := checkInstall(c.input, c.content, dest); err != nil {
+		return false, err
 	}
 	written, err := writeFileIfChanged(dest, []byte(c.content))
 	if err != nil {
