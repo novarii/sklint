@@ -506,14 +506,18 @@ func analyzeContent(ctx context.Context, label, source string, opts circuit.Opti
 		if err != nil {
 			return render.Report{}, err
 		}
-		// Findings that only appear in the edited document join the report,
-		// marked with their pass (their lines refer to that pass's text).
-		seen := map[string]bool{}
+		// Findings in the edited document join the report, marked with their
+		// pass (their lines refer to that pass's text). A REVIEW already
+		// reported for the same text is the same finding; any edit a later
+		// pass makes (STRIP, REWRITE, BLOCK) is new and always counted.
+		reviewed := map[string]bool{}
 		for _, it := range rep.Items {
-			seen[string(it.Decision.Action)+"\x00"+it.Block.Text] = true
+			if it.Decision.Action == circuit.ActionReview {
+				reviewed[it.Block.Text] = true
+			}
 		}
 		for _, it := range next.Items {
-			if it.Decision.Action == circuit.ActionKeep || seen[string(it.Decision.Action)+"\x00"+it.Block.Text] {
+			if it.Decision.Action == circuit.ActionKeep || (it.Decision.Action == circuit.ActionReview && reviewed[it.Block.Text]) {
 				continue
 			}
 			it.Pass = pass + 1

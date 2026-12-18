@@ -105,9 +105,9 @@ func WriteHTML(reports []Report, outPath string) error {
 					noteHTML = fmt.Sprintf(`<div class="trace-note">%s</div>`, html.EscapeString(it.Decision.Note))
 				}
 				fmt.Fprintf(&trace,
-					`<details class="trace" %s><summary><span class="badge badge-%s">%s</span><span class="rule-name">%s</span><span class="loc">L%d–%d · %s</span></summary>%s<div class="trace-body"><div class="trace-col"><div class="trace-hdr">judgments · %s (%s)</div>%s</div><div class="trace-col"><div class="trace-hdr">facts · code</div><div class="facts-wrap">%s</div></div></div></details>`,
+					`<details class="trace" %s><summary><span class="badge badge-%s">%s</span><span class="rule-name">%s</span><span class="loc">L%d–%d%s · %s</span></summary>%s<div class="trace-body"><div class="trace-col"><div class="trace-hdr">judgments · %s (%s)</div>%s</div><div class="trace-col"><div class="trace-hdr">facts · code</div><div class="facts-wrap">%s</div></div></div></details>`,
 					openAttr, strings.ToLower(string(act)), act, html.EscapeString(it.Decision.Rule),
-					b.StartLine, b.EndLine, html.EscapeString(Safe(b.Heading)),
+					b.StartLine, b.EndLine, passLabel(it.Pass), html.EscapeString(Safe(b.Heading)),
 					noteHTML, html.EscapeString(rep.Provider), html.EscapeString(Safe(rep.Model)), jHTML, fHTML,
 				)
 			}
@@ -142,6 +142,15 @@ func WriteHTML(reports []Report, outPath string) error {
 
 	doc := strings.NewReplacer("{{TABS}}", tabs.String(), "{{PANELS}}", panels.String()).Replace(htmlShell)
 	return writeReport(outPath, []byte(doc))
+}
+
+// passLabel marks a finding from a re-check of the sanitized text, whose
+// line numbers refer to that pass.
+func passLabel(pass int) string {
+	if pass == 0 {
+		return ""
+	}
+	return fmt.Sprintf(" [after pass %d]", pass)
 }
 
 // writeReport writes a report through a fresh temporary file and a rename,

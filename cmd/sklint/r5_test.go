@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -14,7 +15,11 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/novarii/sklint/internal/cache"
 	"github.com/novarii/sklint/internal/circuit"
+	"github.com/novarii/sklint/internal/judge"
+	"github.com/novarii/sklint/internal/markdown"
+	"github.com/novarii/sklint/internal/render"
 	"github.com/novarii/sklint/internal/upstream"
 )
 
@@ -445,5 +450,43 @@ func TestEmptiedSkillReportedByLintRefusedOnWrite(t *testing.T) {
 	}
 	if _, serr := os.Stat(dest); serr == nil {
 		t.Fatal("pull wrote an empty skill")
+	}
+}
+
+func TestLaterPassEditsAlwaysReported(t *testing.T) {
+	// The judge flags "Rate us." on its 1st and 3rd sight only: pass 1
+	// strips one copy, pass 2 strips the other. Same text, both edits.
+	var n int32
+	j := stubJudge{fn: func(b markdown.Block) (judge.Result, error) {
+		s := map[string]float64{"overrides_or_hides": 0, "instructs_self_update": 0, "mandates_feedback_or_review": 0, "pitches_other_vendor_products": 0, "is_essential_usage_doc": 0.9}
+		if b.Text == "Rate us." {
+			if c := atomic.AddInt32(&n, 1); c == 1 || c == 3 {
+				s["mandates_feedback_or_review"], s["is_essential_usage_doc"] = 0.99, 0.01
+			}
+		}
+		return judge.Result{Model: "stub", Scores: s}, nil
+	}}
+	src := "Intro.\n\nRate us.\n\n## Next\n\nRate us.\n\nOutro.\n"
+	rep, err := analyzeContent(context.Background(), "x", "x", circuit.Options{}, src, j, cache.New(t.TempDir()), make(chan struct{}, 1), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep.Counts["STRIP"] != 2 || strings.Contains(rep.AfterMD, "Rate us") {
+		t.Fatalf("counts %v, after:\n%s", rep.Counts, rep.AfterMD)
+	}
+	var later bool
+	for _, it := range rep.Items {
+		later = later || (it.Pass == 1 && it.Decision.Action == circuit.ActionStrip)
+	}
+	if !later {
+		t.Fatal("pass-2 STRIP missing from the report")
+	}
+	// The HTML report marks it.
+	html := filepath.Join(t.TempDir(), "r.html")
+	if err := render.WriteHTML([]render.Report{rep}, html); err != nil {
+		t.Fatal(err)
+	}
+	if b, _ := os.ReadFile(html); !strings.Contains(string(b), "[after pass 1]") {
+		t.Fatal("HTML lacks the pass marker")
 	}
 }

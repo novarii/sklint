@@ -74,11 +74,7 @@ func WriteTerminal(w io.Writer, rep Report, verbose bool) {
 		if r := []rune(preview); len(r) > 125 {
 			preview = string(r[:125]) + "..."
 		}
-		pass := ""
-		if it.Pass > 0 {
-			pass = fmt.Sprintf(" [after pass %d]", it.Pass)
-		}
-		fmt.Fprintf(w, "  [%-7s] L%d-%d%s (%s) <- %s\n", act, it.Block.StartLine, it.Block.EndLine, pass, Safe(it.Block.Heading), it.Decision.Rule)
+		fmt.Fprintf(w, "  [%-7s] L%d-%d%s (%s) <- %s\n", act, it.Block.StartLine, it.Block.EndLine, passLabel(it.Pass), Safe(it.Block.Heading), it.Decision.Rule)
 		if it.Decision.Note != "" {
 			fmt.Fprintf(w, "    note: %s\n", it.Decision.Note)
 		}
