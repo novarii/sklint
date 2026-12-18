@@ -47,6 +47,9 @@ func SHA256Hex(s string) string {
 	return hex.EncodeToString(sum[:])
 }
 
+// errBadRedirect marks a redirect Fetch refuses; retrying would not help.
+var errBadRedirect = errors.New("bad redirect")
+
 // MaxSkillBytes caps an upstream SKILL.md; anything larger is refused, never truncated.
 const MaxSkillBytes = 5 << 20
 
@@ -66,14 +69,23 @@ func Fetch(ctx context.Context, client *http.Client, rawURL, etag, lastMod strin
 	c.CheckRedirect = func(req *http.Request, via []*http.Request) error {
 		req.Header.Del("Referer") // a signed URL's query must not travel on
 		if len(via) >= 10 {
-			return errors.New("too many redirects")
+			return fmt.Errorf("%w: too many redirects", errBadRedirect)
 		}
 		for _, v := range via {
 			if v.URL.Scheme == "https" && req.URL.Scheme != "https" {
-				return fmt.Errorf("refusing redirect from https to %s", req.URL.Redacted())
+				return fmt.Errorf("%w: refusing redirect from https to %s", errBadRedirect, Redact(req.URL.String()))
 			}
 		}
 		return nil
+	}
+	// fail wraps a transport error without its URL: Go's *url.Error carries
+	// the full URL, query (a signed token) included.
+	fail := func(err error) error {
+		var ue *url.Error
+		if errors.As(err, &ue) {
+			err = ue.Err
+		}
+		return fmt.Errorf("GET %s: %w", Redact(rawURL), err)
 	}
 	conditional := etag != "" || lastMod != ""
 	var lastErr error
@@ -89,7 +101,7 @@ func Fetch(ctx context.Context, client *http.Client, rawURL, etag, lastMod strin
 		}
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 		if err != nil {
-			return FetchResult{}, err
+			return FetchResult{}, fail(err)
 		}
 		req.Header.Set("User-Agent", "sklint/0.1")
 		req.Header.Set("Accept", "text/markdown, text/plain;q=0.9, */*;q=0.1")
@@ -105,16 +117,16 @@ func Fetch(ctx context.Context, client *http.Client, rawURL, etag, lastMod strin
 			if ctx.Err() != nil {
 				return FetchResult{}, ctx.Err()
 			}
-			if strings.Contains(err.Error(), "refusing redirect") || strings.Contains(err.Error(), "too many redirects") {
-				return FetchResult{}, err // permanent: retrying won't help
+			if errors.Is(err, errBadRedirect) {
+				return FetchResult{}, fail(err) // permanent: retrying won't help
 			}
-			lastErr = err
+			lastErr = fail(err)
 			continue
 		}
 		body, readErr := io.ReadAll(io.LimitReader(resp.Body, MaxSkillBytes+1))
 		resp.Body.Close()
 		if readErr != nil {
-			lastErr = readErr
+			lastErr = fail(readErr)
 			continue
 		}
 		switch {
@@ -169,19 +181,32 @@ func SaveLockfile(path string, lf *Lockfile) error {
 	if err != nil {
 		return err
 	}
-	// Private: tracked URLs can carry access tokens.
-	return writeAtomicMode(path, append(raw, '\n'), 0o600)
+	// Private: tracked URLs can carry access tokens. Always 0600, even if
+	// an older file was more open.
+	return writeAtomicMode(path, append(raw, '\n'), 0o600, false)
 }
 
-// Redact hides a URL's password and query values for reports and messages.
+// Redact hides a URL's password, query and fragment for reports and messages.
 func Redact(raw string) string {
 	u, err := url.Parse(raw)
 	if err != nil {
-		return raw
+		// Unparseable: keep only what precedes any credentials, query or
+		// fragment, never the raw string.
+		cut := raw
+		if i := strings.IndexAny(cut, "?#"); i >= 0 {
+			cut = cut[:i] + "?…"
+		}
+		if i := strings.Index(cut, "://"); i >= 0 {
+			if j := strings.LastIndex(cut, "@"); j > i {
+				cut = cut[:i+3] + "…@" + cut[j+1:]
+			}
+		}
+		return cut
 	}
-	if u.RawQuery != "" {
+	if u.RawQuery != "" || u.ForceQuery {
 		u.RawQuery = "…"
 	}
+	u.Fragment, u.RawFragment = "", ""
 	return u.Redacted()
 }
 
@@ -189,16 +214,17 @@ func Redact(raw string) string {
 // it into place, so a reader never sees a partial file. An existing file's
 // permissions are kept.
 func WriteAtomic(path string, data []byte) error {
-	return writeAtomicMode(path, data, 0o644)
+	return writeAtomicMode(path, data, 0o644, true)
 }
 
-func writeAtomicMode(path string, data []byte, newMode os.FileMode) error {
+// writeAtomicMode writes with mode, or with the existing file's mode when
+// keepMode is set and the file exists.
+func writeAtomicMode(path string, data []byte, mode os.FileMode, keepMode bool) error {
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
-	mode := newMode
-	if fi, err := os.Stat(path); err == nil {
+	if fi, err := os.Stat(path); err == nil && keepMode {
 		mode = fi.Mode().Perm()
 	}
 	f, err := os.CreateTemp(dir, "."+filepath.Base(path)+".*.tmp")

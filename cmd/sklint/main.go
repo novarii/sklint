@@ -1194,6 +1194,8 @@ func runUpdate(args []string) error {
 	for _, name := range slices.Sorted(maps.Keys(lf.Skills)) {
 		entry := lf.Skills[name]
 		dest := upstream.ExpandPath(entry.Dest)
+		// Reports only ever show the redacted URL: it may be signed.
+		source := upstream.Redact(entry.URL)
 		// A 304 only says upstream is unchanged. Re-fetch in full when the local
 		// copy is missing or edited, or the policy or frontmatter choice changed.
 		etag, lastMod := entry.ETag, entry.LastModified
@@ -1203,7 +1205,7 @@ func runUpdate(args []string) error {
 		}
 		fetched, err := upstream.Fetch(ctx, httpClient, entry.URL, etag, lastMod, cf.maxRetries)
 		if err != nil {
-			reports = append(reports, j.errorReport(name, entry.URL, err.Error()))
+			reports = append(reports, j.errorReport(name, source, err.Error()))
 			recordAndPrintFailure(name, err)
 			continue
 		}
@@ -1215,14 +1217,14 @@ func runUpdate(args []string) error {
 		content, err := effectiveContent(dest, fetched.Content, keepExistingFM, os.Stderr)
 		if err != nil {
 			recordFailure(name, err)
-			reports = append(reports, j.errorReport(name, entry.URL, err.Error()))
+			reports = append(reports, j.errorReport(name, source, err.Error()))
 			continue
 		}
 		opts := circuit.Options{Mode: mode, DestPath: entry.Dest, Name: trackedName(name, dest)}
-		rep, err := analyzeContent(ctx, name, upstream.Redact(entry.URL), opts, content, j, store, sem, cf.noCache)
+		rep, err := analyzeContent(ctx, name, source, opts, content, j, store, sem, cf.noCache)
 		if err != nil {
 			recordAndPrintFailure(name, err)
-			reports = append(reports, j.errorReport(name, entry.URL, err.Error()))
+			reports = append(reports, j.errorReport(name, source, err.Error()))
 			continue
 		}
 		reports = append(reports, rep)
