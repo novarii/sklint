@@ -1344,6 +1344,9 @@ func runUpdate(args []string) error {
 	if err != nil {
 		return err
 	}
+	if err := checkOutputs(map[string]string{"--lockfile": cf.lockfile, "--html": cf.htmlOut}); err != nil {
+		return err
+	}
 	lf, err := upstream.LoadLockfile(cf.lockfile)
 	if err != nil {
 		return err

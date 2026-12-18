@@ -731,7 +731,9 @@ func PruneEmptyHeadings(items []ItemResult) {
 		if it.Decision.Action != ActionKeep && it.Decision.Action != ActionReview {
 			continue
 		}
-		if it.Scores["is_essential_usage_doc"] >= 0.75 {
+		// A heading holding half an HTML comment is structure: removing it
+		// would change what the rest of the file means.
+		if it.Scores["is_essential_usage_doc"] >= 0.75 || it.Facts.UnbalancedComment {
 			continue
 		}
 		lvl := markdown.HeadingLevel(it.Block.Text)

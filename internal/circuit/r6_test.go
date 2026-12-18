@@ -80,3 +80,15 @@ func TestRewriteNeedsSafeDestAndName(t *testing.T) {
 		t.Errorf("safe dest and name: %s", d.Action)
 	}
 }
+
+func TestEmptyHeadingWithUnbalancedCommentKept(t *testing.T) {
+	items := []circuit.ItemResult{
+		{Block: markdown.Block{Kind: markdown.KindHeading, Text: "## Feedback <!-- begin"}, Decision: circuit.Decision{Action: circuit.ActionKeep}},
+		{Block: markdown.Block{Kind: markdown.KindBlock, Text: "Rate us."}, Decision: circuit.Decision{Action: circuit.ActionStrip}},
+	}
+	items[0].Facts = circuit.ComputeFacts(items[0].Block)
+	circuit.PruneArtifacts(items, circuit.ModeStrip)
+	if items[0].Decision.Action == circuit.ActionStrip {
+		t.Fatal("heading holding a comment opener pruned")
+	}
+}

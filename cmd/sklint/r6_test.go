@@ -326,3 +326,15 @@ func TestWriteRefusesOversizedResult(t *testing.T) {
 		t.Fatal("file created")
 	}
 }
+
+func TestEmptyUpdateHTMLNeverOverwritesLockfile(t *testing.T) {
+	lock := filepath.Join(t.TempDir(), "lock.json")
+	_ = os.WriteFile(lock, []byte(`{"version":1,"skills":{}}`), 0o600)
+	err := runUpdate([]string{"--provider", "typesafe", "--api-key", "k", "--lockfile", lock, "--html", lock})
+	if err == nil || !strings.Contains(err.Error(), "same file") {
+		t.Fatalf("got %v", err)
+	}
+	if b, _ := os.ReadFile(lock); !strings.HasPrefix(string(b), "{") {
+		t.Fatal("lockfile overwritten by the report")
+	}
+}
