@@ -253,12 +253,17 @@ func resolveKey(envName string) string {
 	if v := strings.TrimSpace(os.Getenv(envName)); v != "" {
 		return v
 	}
-	// Optional Doppler fallback if doppler CLI is installed and configured.
-	if _, err := exec.LookPath("doppler"); err == nil {
-		cmd := exec.Command("doppler", "secrets", "get", envName, "--plain", "-p", "personal-tooling", "-c", "dev_personal", "--no-check-version")
-		if out, err := cmd.Output(); err == nil {
-			if s := strings.TrimSpace(string(out)); s != "" {
-				return s
+	// Optional Doppler fallback when SKLINT_DOPPLER_PROJECT is explicitly set.
+	if proj := strings.TrimSpace(os.Getenv("SKLINT_DOPPLER_PROJECT")); proj != "" {
+		if _, err := exec.LookPath("doppler"); err == nil {
+			args := []string{"secrets", "get", envName, "--plain", "-p", proj, "--no-check-version"}
+			if cfg := strings.TrimSpace(os.Getenv("SKLINT_DOPPLER_CONFIG")); cfg != "" {
+				args = append(args, "-c", cfg)
+			}
+			if out, err := exec.Command("doppler", args...).Output(); err == nil {
+				if s := strings.TrimSpace(string(out)); s != "" {
+					return s
+				}
 			}
 		}
 	}

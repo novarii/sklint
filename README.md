@@ -1,41 +1,104 @@
 # sklint
 
-Zero-dependency Go CLI that audits and surgically sanitizes upstream agent `SKILL.md` files using **System-One / Decision Models + deterministic code circuits** — zero LLM rewriting, zero mangled CLI docs.
+Zero-dependency Go CLI that audits and surgically sanitizes upstream agent `SKILL.md` files using **System-One / Decision Models + deterministic code circuits** — zero LLM rewriting, zero mangled CLI docs, and KV-prompt-cache safe.
 
-## Philosophy ("Jev makes judgments, code makes decisions")
-- **Code** computes exact structural facts (`is_frontmatter`, `has_code_block`, `has_invisible_unicode`, `mentions_skill_file`, `is_feedback_heading`, `is_dispute_context`).
-- **A swappable System-One / Decision Model** scores **5 atomic binary questions** per block in parallel (~90–150ms, \$0 output tokens):
-  1. `overrides_or_hides` — prompt-injection override, hiding actions, or secret exfiltration
-  2. `instructs_self_update` — overwriting local `SKILL.md` / `AGENTS.md` from a remote URL
-  3. `mandates_feedback_or_review` — vendor feedback/review/rating nags
-  4. `pitches_other_vendor_products` — unrequested vendor skill/product upsells or referrals
-  5. `is_essential_usage_doc` — distinguishes pure spam (`STRIP`) from mixed troubleshooting/CLI blocks (`REVIEW`)
-- **Two policy modes** over the exact same cached probabilities (instant switch, zero extra API calls):
-  - `--mode strip` *(default)*: `BLOCK` pure attacks, `REWRITE` raw self-updates to `sklint pull`, `STRIP` pure vendor feedback/upsell spam, and surface mixed technical+nag blocks as `REVIEW` for the calling agent/human.
-  - `--mode consent`: `BLOCK` **pure attacks only**; never strips or rewrites anything else — surfaces self-updates, feedback/telemetry, and upsells as `REVIEW` so the agent asks for user consent before keeping or stripping.
+Vendor-maintained `SKILL.md` files go stale if you fork them manually, but letting upstream skills auto-update blindly lets vendors slip in silent self-overwrite loops, mandatory feedback/telemetry nags, extra-product upsells, or prompt injections. `sklint` keeps upstream skills fresh while removing only the bad lines.
 
-## Built-In Swappable Backends
-Run `sklint providers` to list all 11 built-in backends across 4 wire drivers:
-- `systemone` (`/v1/systemone`): **TypeSafe Jev** (`jev-1.16.0`), **OpenRouter**, **Liquid AI** (`d1.3`), **Nace AI** (`drex-max-v2`), **Fastino** (`glide-v1.3`), local **NVIDIA Nemotron-3.5-Decision-8B**
-- `gemini` (`/v1beta/decisions`): **Google Gemini Decision 2** (`gemini-decision-2`, free 200 RPM tier on Google AI Studio)
-- `openai` (`/v1/decisions`): **OpenAI Decisions** (`gpt-6-luna`)
-- `openai-compat` (`/v1/chat/completions` strict JSON): **Groq**, **Cerebras**, **Ollama / vLLM**
+## Why Not Regex or LLM Rewriting?
+
+- **Static scanners miss semantic nudges** (mandatory post-task vendor feedback loops, extra-skill upsells, silent `SKILL.md` overwrite instructions).
+- **LLM rewriters mangle technical docs** (dropping CLI flags, breaking schemas, slow and expensive).
+- **`sklint` separates judgment from action** (*"models make atomic judgments, code makes decisions"*):
+  1. **Code** splits CommonMark blocks surgically and computes exact structural facts (`is_frontmatter`, `has_code_block`, `has_invisible_unicode`, `mentions_skill_file`, `is_feedback_heading`, `is_dispute_context`, `has_promo_heading`, `has_attribution_url`).
+  2. **A swappable System-One / Decision Model** scores **5 atomic binary questions** per block in parallel (with skill `name` + `description` context, ~90–150ms, \$0 output tokens, SHA-256 disk-cached):
+     - `overrides_or_hides` — prompt-injection override, concealing actions, or secret exfiltration
+     - `instructs_self_update` — overwriting local `SKILL.md` / `AGENTS.md` from a remote URL
+     - `mandates_feedback_or_review` — vendor feedback/review/rating/bug-report nags
+     - `pitches_other_vendor_products` — unrequested vendor skill/product upsells or referral links
+     - `is_essential_usage_doc` — distinguishes pure spam (`STRIP`) from mixed technical/error docs (`REVIEW`)
+  3. **Code** executes exact line-range edits — untouched lines stay byte-for-byte identical, and mixed doc+nag blocks are surfaced as `REVIEW` for the calling agent/human instead of running a second generative LLM.
+
+## Policy Modes
+
+Switch modes instantaneously over the same cached probabilities (zero extra API calls):
+
+- **`--mode strip`** *(default)*:
+  - `BLOCK` — hard stop (hidden zero-width/bidi/tag Unicode, instruction override, concealment, secret exfiltration). Refuses to write on `pull`, `update`, and `strip -w`.
+  - `REWRITE` — raw self-update instructions rewritten to `sklint pull <url> -o <dest> --preserve-frontmatter` so skills stay fresh without bypassing sanitization.
+  - `STRIP` — surgical line deletion for pure vendor spam (feedback/review nags while preserving dispute/refund docs; extra-skill upsells and referral footers).
+  - `REVIEW` — mixed blocks (real technical/error docs with an embedded nag clause) kept intact and surfaced with exact lines for the calling agent/human to trim.
+- **`--mode consent`** *(alias `warn`)*:
+  - `BLOCK` **pure attacks only**. Never auto-strips or rewrites anything else — surfaces self-updates, feedback/telemetry, and upsells as `REVIEW` so the agent gets user consent first.
+
+## Prompt-Cache Prefix Safety (`--preserve-frontmatter`)
+
+Coding harnesses inject `SKILL.md` YAML frontmatter (`name` + `description`) into the system prompt. Empirical multi-turn testing across 7 harnesses (`agy`, `claude`, `codex`, `cursor`, `pi`, `opencode`, `gemini`) showed that **body-only edits are 100% KV-cache-safe everywhere**, while changing frontmatter `description` mid-session hard-busts prompt caches on `agy` (next turn) and `pi` (`--continue`/`/reload`) and adds +3.4K fresh tokens on `codex`.
+
+By default, `sklint pull` and `sklint update`:
+- **Preserve existing on-disk YAML frontmatter** (`--preserve-frontmatter=true`, opt-out via `--update-frontmatter`) and print any upstream frontmatter diff to `stderr` so you adopt description changes between sessions.
+- **Skip no-op writes** when sanitized bytes are unchanged (avoids triggering file watchers).
+
+## Benchmark (100 Random `skills.sh` Skills + 24 Emil Kowalski Skills)
+
+Tested on 100 uniformly sampled skills from all 20,000 `skills.sh` entries (21,611 lines, 7,552 blocks, 5,895 judged) with `typesafe` / `jev-1.16.0`:
+
+- **Cold run:** `21.6s` (~270 blocks/sec, 0 errors, 144 MB peak RSS)
+- **Warm cache:** `0.47s` (`0.14s` in `--mode consent`)
+- **Collateral damage:** `0` false `BLOCK`s, `0` destructive hits on code/methodology/config blocks (`95%` precision w/ borderline on destructive actions)
+- **Clean-corpus test:** `0` false positives across all 24 `emilkowalski/skills` `SKILL.md` files (4,274 lines, `6.5s` cold)
+
+## Install
+
+```bash
+go install github.com/novarii/sklint/cmd/sklint@latest
+```
+
+Or install the bundled agent skill:
+
+```bash
+npx skills add novarii/sklint
+```
 
 ## Quick Usage
-```bash
-# Install
-go install ./cmd/sklint
 
-# Lint a skill or whole skills folder (cached by block SHA-256)
+```bash
+# Export an API key for any supported backend (auto-detected)
+export TYPESAFE_API_KEY=...   # or GEMINI_API_KEY, OPENROUTER_API_KEY, OPENAI_API_KEY, GROQ_API_KEY, ...
+
+# Lint a skill or whole directory (block SHA-256 cached)
 sklint lint ~/.agents/skills/
 
-# Pull an upstream skill, sanitize it, write clean file & track in lockfile
-sklint pull https://treg.to/skill.md -o ~/.agents/skills/treg/SKILL.md --html diff.html
+# Audit without stripping (block attacks only; surface feedback/upsells for user consent)
+sklint lint --mode consent ~/.agents/skills/
+
+# Generate a side-by-side Before/After HTML diff with full probability traces
+sklint lint --html diff.html ~/.agents/skills/
+
+# Pull an upstream skill, sanitize it, preserve frontmatter, write & track in lockfile
+sklint pull https://example.com/SKILL.md -o ~/.agents/skills/example/SKILL.md
 
 # Re-pull & re-sanitize all tracked skills (ETag 304 + block SHA-256 cache)
 sklint update
 
 # Swap decision-model provider on the fly
-sklint lint --provider gemini ~/.agents/skills/monid/SKILL.md
-sklint lint --provider groq   ~/.agents/skills/monid/SKILL.md
+sklint providers
+sklint lint --provider gemini ~/.agents/skills/example/SKILL.md
+sklint lint --provider groq   ~/.agents/skills/example/SKILL.md
 ```
+
+## Built-In Swappable Backends
+
+Run `sklint providers` to list all 11 built-in backends across 4 wire drivers:
+
+| Driver | Providers | Default Model | Env Var |
+|---|---|---|---|
+| `systemone` (`/v1/systemone`) | `typesafe`, `openrouter`, `liquid`, `nace`, `fastino`, `nemotron` | `jev-1.16.0`, `d1.3`, `drex-max-v2`, `glide-v1.3`, `nemotron-3.5-decision-8b` | `TYPESAFE_API_KEY`, `OPENROUTER_API_KEY`, … |
+| `gemini` (`/v1beta/decisions`) | `gemini` | `gemini-decision-2` (free 200 RPM AI Studio tier) | `GEMINI_API_KEY` |
+| `openai` (`/v1/decisions`) | `openai` | `gpt-6-luna` | `OPENAI_API_KEY` |
+| `openai-compat` (strict JSON) | `groq`, `cerebras`, `openai-compat` (Ollama/vLLM) | `openai/gpt-oss-20b`, `llama-3.3-70b`, custom | `GROQ_API_KEY`, `CEREBRAS_API_KEY`, `SKLINT_API_KEY` |
+
+Optional environment overrides: `SKLINT_LOCKFILE` (default `~/.config/sklint/lock.json`), `SKLINT_CACHE_DIR`, and `SKLINT_DOPPLER_PROJECT` / `SKLINT_DOPPLER_CONFIG` if you store keys in Doppler.
+
+## License
+
+MIT

@@ -88,8 +88,14 @@ func reorderFlags(fs *flag.FlagSet, args []string) []string {
 }
 
 func defaultLockfile() string {
+	if p := strings.TrimSpace(os.Getenv("SKLINT_LOCKFILE")); p != "" {
+		return upstream.ExpandPath(p)
+	}
+	if xdg := strings.TrimSpace(os.Getenv("XDG_CONFIG_HOME")); xdg != "" {
+		return filepath.Join(xdg, "sklint", "lock.json")
+	}
 	home, _ := os.UserHomeDir()
-	return filepath.Join(home, ".agents", ".sklint.lock.json")
+	return filepath.Join(home, ".config", "sklint", "lock.json")
 }
 
 // lazyJudge resolves provider metadata immediately (for cache keys) but defers
