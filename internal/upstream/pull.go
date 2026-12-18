@@ -405,6 +405,10 @@ func LockLockfile(path string) (func(), error) {
 	return lockFile(path+".lock", 30*time.Second)
 }
 
+// ExpandPath expands a leading ~ or ~/ to the home directory. The rest is
+// attached as written, never cleaned: `..` after a symlink must go up from
+// the link's target (as the shell's own expansion does), which only the
+// filesystem can resolve.
 func ExpandPath(p string) string {
 	if p == "~" {
 		if home, err := os.UserHomeDir(); err == nil {
@@ -413,7 +417,7 @@ func ExpandPath(p string) string {
 	}
 	if strings.HasPrefix(p, "~/") {
 		if home, err := os.UserHomeDir(); err == nil {
-			return filepath.Join(home, p[2:])
+			return strings.TrimRight(home, `/\`) + string(filepath.Separator) + p[2:]
 		}
 	}
 	return p
