@@ -15,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/novarii/sklint/internal/markdown"
 	"github.com/novarii/sklint/internal/redact"
 )
 
@@ -100,6 +101,10 @@ func Fetch(ctx context.Context, client *http.Client, rawURL, etag, lastMod strin
 	c.Transport = checkLocation{cmpOr(client.Transport, http.DefaultTransport)}
 	c.CheckRedirect = func(req *http.Request, via []*http.Request) error {
 		req.Header.Del("Referer") // a signed URL's query must not travel on
+		// Validators belong to the URL asked for: another URL's 304 would
+		// vouch for content it never served.
+		req.Header.Del("If-None-Match")
+		req.Header.Del("If-Modified-Since")
 		if len(via) >= 10 {
 			return errBadRedirect
 		}
@@ -165,15 +170,24 @@ func Fetch(ctx context.Context, client *http.Client, rawURL, etag, lastMod strin
 			lastErr = fail(readErr)
 			continue
 		}
+		redirected := resp.Request.URL.String() != req.URL.String()
 		switch {
+		case resp.StatusCode == http.StatusNotModified && conditional && redirected:
+			// A 304 from a URL the validators don't belong to says
+			// nothing: ask once more, unconditionally.
+			etag, lastMod, conditional = "", "", false
+			attempt--
+			continue
 		case resp.StatusCode == http.StatusNotModified && conditional:
 			return FetchResult{NotModified: true, ETag: etag, LastModified: lastMod}, nil
 		case resp.StatusCode == http.StatusOK:
 			if len(body) > MaxSkillBytes {
 				return FetchResult{}, fmt.Errorf("GET %s: larger than %d bytes; refusing", redact.URL(rawURL), MaxSkillBytes)
 			}
-			if strings.TrimSpace(string(body)) == "" {
+			if t := strings.TrimPrefix(string(body), "\ufeff"); strings.TrimSpace(t) == "" {
 				return FetchResult{}, fmt.Errorf("GET %s: empty body; refusing", redact.URL(rawURL))
+			} else if len(markdown.Split(t)) == 0 {
+				return FetchResult{}, fmt.Errorf("GET %s: upstream has no content; refusing", redact.URL(rawURL))
 			}
 			if ct := strings.ToLower(resp.Header.Get("Content-Type")); strings.HasPrefix(ct, "text/html") {
 				return FetchResult{}, fmt.Errorf("GET %s returned an HTML page, not markdown (use the raw file URL)", redact.URL(rawURL))
@@ -184,7 +198,7 @@ func Fetch(ctx context.Context, client *http.Client, rawURL, etag, lastMod strin
 				ETag:         resp.Header.Get("ETag"),
 				LastModified: resp.Header.Get("Last-Modified"),
 				SHA256:       SHA256Hex(txt),
-				Redirected:   resp.Request.URL.String() != req.URL.String(),
+				Redirected:   redirected,
 			}, nil
 		}
 		lastErr = fmt.Errorf("GET %s -> HTTP %d", redact.URL(rawURL), resp.StatusCode)
@@ -210,9 +224,35 @@ func RealPath(path string) (string, error) {
 	return path, nil // doesn't exist yet
 }
 
+// regularOrMissing refuses an existing path (after symlinks) that is not a
+// regular file: a FIFO would block a read, a device or directory is no
+// lockfile or skill.
+func regularOrMissing(path string) error {
+	fi, err := os.Stat(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			if _, lerr := os.Lstat(path); lerr == nil {
+				return fmt.Errorf("%s is a broken symlink; refusing", path)
+			}
+			return nil
+		}
+		return err
+	}
+	if !fi.Mode().IsRegular() {
+		return fmt.Errorf("%s is not a regular file; refusing", path)
+	}
+	return nil
+}
+
+// CheckRegular is regularOrMissing for callers outside the package.
+func CheckRegular(path string) error { return regularOrMissing(path) }
+
 func LoadLockfile(path string) (*Lockfile, error) {
 	path, err := RealPath(path)
 	if err != nil {
+		return nil, err
+	}
+	if err := regularOrMissing(path); err != nil {
 		return nil, err
 	}
 	raw, err := os.ReadFile(path)
@@ -235,6 +275,9 @@ func LoadLockfile(path string) (*Lockfile, error) {
 func SaveLockfile(path string, lf *Lockfile) error {
 	path, err := RealPath(path)
 	if err != nil {
+		return err
+	}
+	if err := regularOrMissing(path); err != nil {
 		return err
 	}
 	raw, err := json.MarshalIndent(lf, "", "  ")
@@ -295,6 +338,12 @@ func writeAtomicMode(path string, data []byte, mode os.FileMode, keepMode bool) 
 func LockLockfile(path string) (func(), error) {
 	path, err := RealPath(path)
 	if err != nil {
+		return nil, err
+	}
+	if err := regularOrMissing(path); err != nil {
+		return nil, err
+	}
+	if err := regularOrMissing(path + ".lock"); err != nil {
 		return nil, err
 	}
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
