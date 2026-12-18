@@ -66,3 +66,28 @@ func TestCacheRejectsDuplicateScores(t *testing.T) {
 		t.Fatal("duplicate cached score accepted")
 	}
 }
+
+func TestCachePutLeavesNoTempOnFailedRename(t *testing.T) {
+	dir := t.TempDir()
+	s := cache.New(dir)
+	blk := markdown.Block{Kind: markdown.KindBlock, Text: "y"}
+	key := cache.Key("p", "m", blk)
+	s.Put("p", "m", key, cache.Entry{Model: "m", Scores: map[string]float64{"a": 0.1}})
+	var path string
+	_ = filepath.WalkDir(dir, func(p string, d os.DirEntry, err error) error {
+		if strings.HasSuffix(p, key+".json") {
+			path = p
+		}
+		return nil
+	})
+	// Replace the entry by a non-empty directory: the rename must fail.
+	_ = os.Remove(path)
+	_ = os.MkdirAll(filepath.Join(path, "x"), 0o755)
+	cache.New(dir).Put("p", "m", key, cache.Entry{Model: "m", Scores: map[string]float64{"a": 0.2}})
+	ents, _ := os.ReadDir(filepath.Dir(path))
+	for _, e := range ents {
+		if strings.HasSuffix(e.Name(), ".tmp") {
+			t.Fatalf("temp file left: %s", e.Name())
+		}
+	}
+}

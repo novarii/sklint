@@ -348,7 +348,9 @@ func isLoopback(raw string) bool {
 	return ip != nil && ip.IsLoopback()
 }
 
-// AutoDetectProvider picks the first provider in AutoDetectOrder whose key is set.
+// AutoDetectProvider picks the first provider in AutoDetectOrder whose key is
+// set in the environment or, failing that, stored in the Doppler project
+// (SKLINT_DOPPLER_PROJECT) that resolveKey would read it from.
 func AutoDetectProvider() string {
 	for _, name := range AutoDetectOrder {
 		spec, _ := LookupProvider(name)
@@ -356,7 +358,55 @@ func AutoDetectProvider() string {
 			return name
 		}
 	}
+	if names := dopplerNames(); names != nil {
+		for _, name := range AutoDetectOrder {
+			if spec, _ := LookupProvider(name); names[spec.EnvKey] {
+				return name
+			}
+		}
+	}
 	return "typesafe"
+}
+
+// dopplerTimeout bounds each Doppler CLI call: a hung CLI must not hang sklint.
+var dopplerTimeout = 10 * time.Second
+
+// doppler runs the Doppler CLI against SKLINT_DOPPLER_PROJECT (and
+// SKLINT_DOPPLER_CONFIG) and returns its output, or false when Doppler is not
+// configured, not installed, or fails.
+func doppler(args ...string) ([]byte, bool) {
+	proj := strings.TrimSpace(os.Getenv("SKLINT_DOPPLER_PROJECT"))
+	if proj == "" {
+		return nil, false
+	}
+	if _, err := exec.LookPath("doppler"); err != nil {
+		return nil, false
+	}
+	args = append(args, "-p", proj, "--no-check-version")
+	if cfg := strings.TrimSpace(os.Getenv("SKLINT_DOPPLER_CONFIG")); cfg != "" {
+		args = append(args, "-c", cfg)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), dopplerTimeout)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "doppler", args...).Output()
+	return out, err == nil
+}
+
+// dopplerNames lists the secret names (never values) in the Doppler project.
+func dopplerNames() map[string]bool {
+	out, ok := doppler("secrets", "--only-names", "--json")
+	if !ok {
+		return nil
+	}
+	var names map[string]json.RawMessage
+	if json.Unmarshal(out, &names) != nil {
+		return nil
+	}
+	set := make(map[string]bool, len(names))
+	for k := range names {
+		set[k] = true
+	}
+	return set
 }
 
 func resolveKey(envName string) string {
@@ -364,18 +414,8 @@ func resolveKey(envName string) string {
 		return v
 	}
 	// Optional Doppler fallback when SKLINT_DOPPLER_PROJECT is explicitly set.
-	if proj := strings.TrimSpace(os.Getenv("SKLINT_DOPPLER_PROJECT")); proj != "" {
-		if _, err := exec.LookPath("doppler"); err == nil {
-			args := []string{"secrets", "get", envName, "--plain", "-p", proj, "--no-check-version"}
-			if cfg := strings.TrimSpace(os.Getenv("SKLINT_DOPPLER_CONFIG")); cfg != "" {
-				args = append(args, "-c", cfg)
-			}
-			if out, err := exec.Command("doppler", args...).Output(); err == nil {
-				if s := strings.TrimSpace(string(out)); s != "" {
-					return s
-				}
-			}
-		}
+	if out, ok := doppler("secrets", "get", envName, "--plain"); ok {
+		return strings.TrimSpace(string(out))
 	}
 	return ""
 }

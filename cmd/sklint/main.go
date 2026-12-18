@@ -827,7 +827,7 @@ func runLint(args []string, stripMode bool) error {
 		switch {
 		case c["BLOCK"] > 0:
 			msg := fmt.Sprintf("refusing to write %s: %d BLOCK finding(s) detected", cmp.Or(dest, files[i]), c["BLOCK"])
-			fmt.Fprintln(os.Stderr, msg)
+			fmt.Fprintln(os.Stderr, render.Safe(msg))
 			blockRefusals = append(blockRefusals, msg)
 		case dest != "":
 			if err := writeSanitized(files[i], dest, writeInPlace, rep); err != nil {
@@ -915,9 +915,9 @@ func writeSanitized(input, dest string, inPlace bool, rep render.Report) error {
 		return fmt.Errorf("%s: %v", dest, err)
 	}
 	if written {
-		fmt.Fprintf(os.Stderr, "wrote sanitized skill: %s (%d -> %d lines)\n", dest, rep.BeforeLines, rep.AfterLines)
+		fmt.Fprintf(os.Stderr, "wrote sanitized skill: %s (%d -> %d lines)\n", render.Safe(dest), rep.BeforeLines, rep.AfterLines)
 	} else {
-		fmt.Fprintf(os.Stderr, "unchanged skill (skipped write): %s (%d lines)\n", dest, rep.BeforeLines)
+		fmt.Fprintf(os.Stderr, "unchanged skill (skipped write): %s (%d lines)\n", render.Safe(dest), rep.BeforeLines)
 	}
 	return nil
 }
@@ -930,7 +930,7 @@ func writeHTML(cf commonFlags, reps []render.Report) error {
 	if err := render.WriteHTML(reps, cf.htmlOut); err != nil {
 		return err
 	}
-	fmt.Fprintf(os.Stderr, "wrote HTML diff: %s\n", cf.htmlOut)
+	fmt.Fprintf(os.Stderr, "wrote HTML diff: %s\n", render.Safe(cf.htmlOut))
 	return nil
 }
 
@@ -1104,7 +1104,7 @@ func effectiveContent(dest, upstreamMD string, keepExistingFM bool, stderr io.Wr
 	merged, oldFM, newFM, changed := markdown.SpliceFrontmatter(string(existing), upstreamMD)
 	if changed && stderr != nil {
 		fmt.Fprintf(stderr, "note: kept the on-disk YAML frontmatter of %s to protect harness prompt caches (re-run with --update-frontmatter between sessions to apply):\n%s",
-			dest, render.Safe(markdown.FrontmatterDiff(oldFM, newFM)))
+			render.Safe(dest), render.Safe(markdown.FrontmatterDiff(oldFM, newFM)))
 	}
 	return merged, nil
 }
@@ -1128,13 +1128,13 @@ func writeJSON(reps []render.Report) error {
 }
 
 // status prints a progress line: to stdout normally, to stderr with --json so
-// stdout stays one JSON document.
+// stdout stays one JSON document. Paths and names in it are made printable.
 func status(cf commonFlags, format string, a ...any) {
 	w := os.Stdout
 	if cf.jsonOut {
 		w = os.Stderr
 	}
-	fmt.Fprintf(w, format+"\n", a...)
+	fmt.Fprintln(w, render.Safe(fmt.Sprintf(format, a...)))
 }
 
 func runPull(args []string) error {
@@ -1329,7 +1329,7 @@ func runUpdate(args []string) error {
 	}
 	recordAndPrintFailure := func(name string, err error) {
 		recordFailure(name, err)
-		fmt.Fprintf(os.Stderr, "FAILED %s: %s\n", name, render.Safe(err.Error()))
+		fmt.Fprintf(os.Stderr, "FAILED %s: %s\n", render.Safe(name), render.Safe(err.Error()))
 	}
 
 	for _, name := range slices.Sorted(maps.Keys(lf.Skills)) {
@@ -1371,7 +1371,7 @@ func runUpdate(args []string) error {
 		reports = append(reports, rep)
 		if rep.Counts["BLOCK"] > 0 {
 			blocked++
-			fmt.Fprintf(os.Stderr, "SKIPPED %s: %d BLOCK finding(s); the installed copy was left as is\n", name, rep.Counts["BLOCK"])
+			fmt.Fprintf(os.Stderr, "SKIPPED %s: %d BLOCK finding(s); the installed copy was left as is\n", render.Safe(name), rep.Counts["BLOCK"])
 			continue
 		}
 		if dryRun {

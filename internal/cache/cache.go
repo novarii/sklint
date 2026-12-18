@@ -140,9 +140,9 @@ func (s *Store) Put(provider, model, key string, e Entry) {
 		return
 	}
 	_, werr := f.Write(raw)
-	if cerr := f.Close(); werr == nil && cerr == nil {
-		_ = os.Rename(f.Name(), p)
-	} else {
+	cerr := f.Close()
+	// Never leave a temp file behind, whichever step failed.
+	if werr != nil || cerr != nil || os.Rename(f.Name(), p) != nil {
 		_ = os.Remove(f.Name())
 	}
 }
