@@ -19,6 +19,7 @@ import (
 	"github.com/novarii/sklint/internal/circuit"
 	"github.com/novarii/sklint/internal/judge"
 	"github.com/novarii/sklint/internal/markdown"
+	"github.com/novarii/sklint/internal/redact"
 	"github.com/novarii/sklint/internal/render"
 	"github.com/novarii/sklint/internal/upstream"
 )
@@ -613,7 +614,7 @@ func TestRound4Main(t *testing.T) {
 	}
 
 	// Signed URLs are redacted in reports.
-	if r := upstream.Redact("https://x.example/SKILL.md?token=secret"); strings.Contains(r, "secret") {
+	if r := redact.URL("https://x.example/SKILL.md?token=secret"); strings.Contains(r, "secret") {
 		t.Fatalf("token leaked: %s", r)
 	}
 }

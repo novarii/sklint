@@ -4,22 +4,8 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
-	"strings"
 	"testing"
 )
-
-func TestRedactUnparseableURL(t *testing.T) {
-	for _, raw := range []string{
-		"https://x.example/%zz?token=SECRET",
-		"http://user:SECRET@[bad/SKILL.md",
-		"https://x.example/SKILL.md?token=SECRET",
-		"https://x.example/SKILL.md#SECRET",
-	} {
-		if r := Redact(raw); strings.Contains(r, "SECRET") {
-			t.Errorf("%q -> %q", raw, r)
-		}
-	}
-}
 
 func TestSaveLockfileIsPrivate(t *testing.T) {
 	if runtime.GOOS == "windows" {

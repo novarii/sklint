@@ -26,6 +26,7 @@ import (
 	"github.com/novarii/sklint/internal/circuit"
 	"github.com/novarii/sklint/internal/judge"
 	"github.com/novarii/sklint/internal/markdown"
+	"github.com/novarii/sklint/internal/redact"
 	"github.com/novarii/sklint/internal/render"
 	"github.com/novarii/sklint/internal/upstream"
 )
@@ -1214,7 +1215,7 @@ func runPull(args []string) error {
 		return err
 	}
 	opts := circuit.Options{Mode: mode, DestPath: outPath, Name: trackedName(name, dest), SourceURL: rawURL}
-	rep, err := analyzeContent(ctx, name, upstream.Redact(rawURL), opts, content, j, cache.New(""), cf.semaphore(), cf.noCache)
+	rep, err := analyzeContent(ctx, name, redact.URL(rawURL), opts, content, j, cache.New(""), cf.semaphore(), cf.noCache)
 	if err != nil {
 		return err
 	}
@@ -1343,7 +1344,7 @@ func runUpdate(args []string) error {
 		entry := lf.Skills[name]
 		dest := upstream.ExpandPath(entry.Dest)
 		// Reports only ever show the redacted URL: it may be signed.
-		source := upstream.Redact(entry.URL)
+		source := redact.URL(entry.URL)
 		// A 304 only says upstream is unchanged. Re-fetch in full when the local
 		// copy is missing or edited, or the policy or frontmatter choice changed.
 		etag, lastMod := entry.ETag, entry.LastModified

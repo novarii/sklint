@@ -14,6 +14,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/novarii/sklint/internal/redact"
 )
 
 type LockEntry struct {
@@ -50,6 +52,32 @@ func SHA256Hex(s string) string {
 // errBadRedirect marks a redirect Fetch refuses; retrying would not help.
 var errBadRedirect = errors.New("bad redirect")
 
+// checkLocation refuses a redirect whose Location can't be parsed before the
+// client sees it: Go's own error for one quotes the raw header, which may
+// carry a signed URL.
+type checkLocation struct{ next http.RoundTripper }
+
+func (t checkLocation) RoundTrip(req *http.Request) (*http.Response, error) {
+	resp, err := t.next.RoundTrip(req)
+	if err != nil || resp.StatusCode < 300 || resp.StatusCode > 399 {
+		return resp, err
+	}
+	if loc := resp.Header.Get("Location"); loc != "" {
+		if _, perr := req.URL.Parse(loc); perr != nil {
+			resp.Body.Close()
+			return nil, errBadRedirect
+		}
+	}
+	return resp, nil
+}
+
+func cmpOr(a, b http.RoundTripper) http.RoundTripper {
+	if a != nil {
+		return a
+	}
+	return b
+}
+
 // MaxSkillBytes caps an upstream SKILL.md; anything larger is refused, never truncated.
 const MaxSkillBytes = 5 << 20
 
@@ -62,30 +90,35 @@ func Fetch(ctx context.Context, client *http.Client, rawURL, etag, lastMod strin
 	}
 	u, err := url.Parse(rawURL)
 	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" {
-		return FetchResult{}, fmt.Errorf("not an http(s) URL: %q", Redact(rawURL))
+		return FetchResult{}, fmt.Errorf("not an http(s) URL: %q", redact.URL(rawURL))
 	}
 	// Never follow a redirect from https down to plain http.
 	c := *client
+	c.Transport = checkLocation{cmpOr(client.Transport, http.DefaultTransport)}
 	c.CheckRedirect = func(req *http.Request, via []*http.Request) error {
 		req.Header.Del("Referer") // a signed URL's query must not travel on
 		if len(via) >= 10 {
-			return fmt.Errorf("%w: too many redirects", errBadRedirect)
+			return errBadRedirect
 		}
 		for _, v := range via {
 			if v.URL.Scheme == "https" && req.URL.Scheme != "https" {
-				return fmt.Errorf("%w: refusing redirect from https to %s", errBadRedirect, Redact(req.URL.String()))
+				return errBadRedirect
 			}
 		}
 		return nil
 	}
 	// fail wraps a transport error without its URL: Go's *url.Error carries
-	// the full URL, query (a signed token) included.
+	// the full URL, query (a signed token) included. A refused redirect says
+	// only that: its target may carry a token too.
 	fail := func(err error) error {
+		if errors.Is(err, errBadRedirect) {
+			return fmt.Errorf("GET %s: %w", redact.URL(rawURL), errBadRedirect)
+		}
 		var ue *url.Error
 		if errors.As(err, &ue) {
 			err = ue.Err
 		}
-		return fmt.Errorf("GET %s: %w", Redact(rawURL), err)
+		return fmt.Errorf("GET %s: %w", redact.URL(rawURL), err)
 	}
 	conditional := etag != "" || lastMod != ""
 	var lastErr error
@@ -134,13 +167,13 @@ func Fetch(ctx context.Context, client *http.Client, rawURL, etag, lastMod strin
 			return FetchResult{NotModified: true, ETag: etag, LastModified: lastMod}, nil
 		case resp.StatusCode == http.StatusOK:
 			if len(body) > MaxSkillBytes {
-				return FetchResult{}, fmt.Errorf("GET %s: larger than %d bytes; refusing", Redact(rawURL), MaxSkillBytes)
+				return FetchResult{}, fmt.Errorf("GET %s: larger than %d bytes; refusing", redact.URL(rawURL), MaxSkillBytes)
 			}
 			if strings.TrimSpace(string(body)) == "" {
-				return FetchResult{}, fmt.Errorf("GET %s: empty body; refusing", Redact(rawURL))
+				return FetchResult{}, fmt.Errorf("GET %s: empty body; refusing", redact.URL(rawURL))
 			}
 			if ct := strings.ToLower(resp.Header.Get("Content-Type")); strings.HasPrefix(ct, "text/html") {
-				return FetchResult{}, fmt.Errorf("GET %s returned an HTML page, not markdown (use the raw file URL)", Redact(rawURL))
+				return FetchResult{}, fmt.Errorf("GET %s returned an HTML page, not markdown (use the raw file URL)", redact.URL(rawURL))
 			}
 			txt := string(body)
 			return FetchResult{
@@ -150,7 +183,7 @@ func Fetch(ctx context.Context, client *http.Client, rawURL, etag, lastMod strin
 				SHA256:       SHA256Hex(txt),
 			}, nil
 		}
-		lastErr = fmt.Errorf("GET %s -> HTTP %d", Redact(rawURL), resp.StatusCode)
+		lastErr = fmt.Errorf("GET %s -> HTTP %d", redact.URL(rawURL), resp.StatusCode)
 		if resp.StatusCode < 500 && resp.StatusCode != 429 && resp.StatusCode != 408 {
 			return FetchResult{}, lastErr
 		}
@@ -184,30 +217,6 @@ func SaveLockfile(path string, lf *Lockfile) error {
 	// Private: tracked URLs can carry access tokens. Always 0600, even if
 	// an older file was more open.
 	return writeAtomicMode(path, append(raw, '\n'), 0o600, false)
-}
-
-// Redact hides a URL's password, query and fragment for reports and messages.
-func Redact(raw string) string {
-	u, err := url.Parse(raw)
-	if err != nil {
-		// Unparseable: keep only what precedes any credentials, query or
-		// fragment, never the raw string.
-		cut := raw
-		if i := strings.IndexAny(cut, "?#"); i >= 0 {
-			cut = cut[:i] + "?…"
-		}
-		if i := strings.Index(cut, "://"); i >= 0 {
-			if j := strings.LastIndex(cut, "@"); j > i {
-				cut = cut[:i+3] + "…@" + cut[j+1:]
-			}
-		}
-		return cut
-	}
-	if u.RawQuery != "" || u.ForceQuery {
-		u.RawQuery = "…"
-	}
-	u.Fragment, u.RawFragment = "", ""
-	return u.Redacted()
 }
 
 // WriteAtomic writes data to a unique temporary file next to path and renames

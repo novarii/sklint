@@ -20,6 +20,7 @@ import (
 
 	"github.com/novarii/sklint/internal/circuit"
 	"github.com/novarii/sklint/internal/markdown"
+	"github.com/novarii/sklint/internal/redact"
 )
 
 type Result struct {
@@ -426,7 +427,7 @@ func doJSONWithRetry(ctx context.Context, client *http.Client, url string, heade
 	for attempt := 0; attempt <= maxRetries; attempt++ {
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("POST %s: invalid request", redact.URL(url))
 		}
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set("User-Agent", "sklint/0.1")
@@ -441,7 +442,8 @@ func doJSONWithRetry(ctx context.Context, client *http.Client, url string, heade
 			if ctx.Err() != nil {
 				return nil, ctx.Err()
 			}
-			lastErr = err
+			// Go's error names the request URL, which may carry a key.
+			lastErr = redact.Error(err)
 			if attempt == maxRetries {
 				break
 			}

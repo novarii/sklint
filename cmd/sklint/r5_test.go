@@ -19,6 +19,7 @@ import (
 	"github.com/novarii/sklint/internal/circuit"
 	"github.com/novarii/sklint/internal/judge"
 	"github.com/novarii/sklint/internal/markdown"
+	"github.com/novarii/sklint/internal/redact"
 	"github.com/novarii/sklint/internal/render"
 	"github.com/novarii/sklint/internal/upstream"
 )
@@ -565,5 +566,55 @@ func TestOwnRewriteNotReviewedOnLaterPass(t *testing.T) {
 	}
 	if rep.Counts["REWRITE"] != 1 || rep.Counts["REVIEW"] != 0 {
 		t.Fatalf("want one REWRITE and no REVIEW, got %v", rep.Counts)
+	}
+}
+
+// Round 6: credentials in a judge base URL, a username-only token, and a
+// malformed redirect Location never reach output or errors.
+func TestCredentialsNeverLeak(t *testing.T) {
+	l, _ := net.Listen("tcp", "127.0.0.1:0")
+	dead := "http://" + l.Addr().String()
+	l.Close()
+	dir := t.TempDir()
+	t.Setenv("SKLINT_CACHE_DIR", filepath.Join(dir, "cache"))
+	p := filepath.Join(dir, "demo", "SKILL.md")
+	_ = os.MkdirAll(filepath.Dir(p), 0o755)
+	_ = os.WriteFile(p, []byte("Run `demo`.\n"), 0o644)
+	var err error
+	out := captureStderr(t, func() {
+		captureStdout(t, func() {
+			err = runLint([]string{"--provider", "typesafe", "--api-key", "k", "--retries", "0", "--base-url", dead + "/v1?key=SECRET", "--json", p}, false)
+		})
+	})
+	if err == nil || strings.Contains(err.Error(), "SECRET") || strings.Contains(out, "SECRET") {
+		t.Fatalf("judge base URL leaked: %v\n%s", err, out)
+	}
+
+	if r := redact.URL("https://ghp_SECRET@x.example/SKILL.md"); strings.Contains(r, "SECRET") || !strings.Contains(r, "x.example/SKILL.md") {
+		t.Fatalf("username-only token: %q", r)
+	}
+
+	js := judgeServer(t)
+	defer js.Close()
+	bad := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header()["Location"] = []string{"http://[::1%zz/x?sig=SECRET"}
+		w.WriteHeader(http.StatusFound)
+	}))
+	defer bad.Close()
+	for _, u := range []string{bad.URL + "/SKILL.md", strings.Replace(dead, "http://", "http://ghp_SECRET@", 1) + "/SKILL.md"} {
+		lock := filepath.Join(t.TempDir(), "lock.json")
+		writeLock(t, lock, map[string][2]string{"demo": {u, filepath.Join(dir, "x", "SKILL.md")}})
+		var out string
+		stderr := captureStderr(t, func() {
+			out = captureStdout(t, func() {
+				err = runUpdate([]string{"--provider", "typesafe", "--base-url", js.URL, "--api-key", "k", "--lockfile", lock, "--retries", "0", "--json"})
+			})
+		})
+		if err == nil || strings.Contains(err.Error(), "SECRET") || strings.Contains(out, "SECRET") || strings.Contains(stderr, "SECRET") {
+			t.Fatalf("%s leaked: %v\n%s\n%s", u, err, out, stderr)
+		}
+	}
+	if _, err := upstream.Fetch(context.Background(), http.DefaultClient, bad.URL, "", "", 0); err == nil || !strings.HasSuffix(err.Error(), ": bad redirect") {
+		t.Fatalf("malformed Location: %v", err)
 	}
 }
