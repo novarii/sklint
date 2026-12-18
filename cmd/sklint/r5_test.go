@@ -123,6 +123,9 @@ func TestScanSymlinkPolicy(t *testing.T) {
 	mk(filepath.Join(ext, "real", "SKILL.md"), "# ext\n")
 	_ = os.Symlink(filepath.Join(ext, "real", "SKILL.md"), filepath.Join(ext, "SKILL.md"))
 	_ = os.Symlink(ext, filepath.Join(skills, "ext"))
+	// Reachable only through a directory link inside ext (.git is not walked).
+	mk(filepath.Join(ext, ".git", "inner", "SKILL.md"), "# inner\n")
+	_ = os.Symlink(filepath.Join(ext, ".git", "inner"), filepath.Join(ext, "inner"))
 
 	var files, skipped []string
 	var err error
@@ -134,7 +137,7 @@ func TestScanSymlinkPolicy(t *testing.T) {
 	if strings.Contains(joined, "evil") {
 		t.Fatalf("symlink to a file outside its skill dir scanned: %v", files)
 	}
-	if !strings.Contains(joined, filepath.Join("ok", "SKILL.md")) || !strings.Contains(joined, filepath.Join("ext", "SKILL.md")) {
+	if !strings.Contains(joined, filepath.Join("ok", "SKILL.md")) || !strings.Contains(joined, filepath.Join("ext", "SKILL.md")) || !strings.Contains(joined, filepath.Join("ext", "inner", "SKILL.md")) {
 		t.Fatalf("missing skills: %v", files)
 	}
 	sk := strings.Join(skipped, "\n")
