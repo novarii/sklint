@@ -206,18 +206,21 @@ func TestAmbiguousURLlessUpsellRoutesToReviewNotStrip(t *testing.T) {
 }
 
 func TestPruneArtifactsRespectsConsentModeAndPrunesDanglingHR(t *testing.T) {
-	makeItems := func() []circuit.ItemResult {
+	// last is the final block's action: the consent check keeps the original
+	// BLOCK; the strip check uses a STRIP (r9: a BLOCK removes nothing, so it
+	// prunes nothing; see TestBlockIsNotRemovedForPruning).
+	makeItems := func(last circuit.Action) []circuit.ItemResult {
 		return []circuit.ItemResult{
 			{Block: markdown.Block{Kind: markdown.KindHeading, Text: "## Best Practices"}, Decision: circuit.Decision{Action: circuit.ActionKeep}},
 			{Block: markdown.Block{Kind: markdown.KindBlock, Text: "Keep things clean."}, Decision: circuit.Decision{Action: circuit.ActionKeep}},
 			{Block: markdown.Block{Kind: markdown.KindBlock, Text: "---"}, Decision: circuit.Decision{Action: circuit.ActionKeep}},
 			{Block: markdown.Block{Kind: markdown.KindHeading, Text: "## Bad Section"}, Decision: circuit.Decision{Action: circuit.ActionKeep}},
-			{Block: markdown.Block{Kind: markdown.KindBlock, Text: "Blocked attack"}, Decision: circuit.Decision{Action: circuit.ActionBlock}},
+			{Block: markdown.Block{Kind: markdown.KindBlock, Text: "Blocked attack"}, Decision: circuit.Decision{Action: last}},
 		}
 	}
 
 	// In ModeConsent, PruneArtifacts MUST NOT emit STRIP
-	consentItems := makeItems()
+	consentItems := makeItems(circuit.ActionBlock)
 	circuit.PruneArtifacts(consentItems, circuit.ModeConsent)
 	for i, it := range consentItems {
 		if it.Decision.Action == circuit.ActionStrip {
@@ -226,7 +229,7 @@ func TestPruneArtifactsRespectsConsentModeAndPrunesDanglingHR(t *testing.T) {
 	}
 
 	// In ModeStrip, empty heading and dangling trailing HR are both pruned
-	stripItems := makeItems()
+	stripItems := makeItems(circuit.ActionStrip)
 	circuit.PruneArtifacts(stripItems, circuit.ModeStrip)
 	if stripItems[3].Decision.Action != circuit.ActionStrip || stripItems[3].Decision.Rule != "g_prune_empty_heading" {
 		t.Fatalf("expected empty heading pruned, got %+v", stripItems[3].Decision)

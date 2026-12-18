@@ -640,9 +640,10 @@ func analyzeOnce(ctx context.Context, label, source string, opts circuit.Options
 			modelUsed = it.Model
 		}
 		switch it.Decision.Action {
-		case circuit.ActionStrip, circuit.ActionBlock:
-			// Never silently delete a YAML frontmatter block; frontmatter BLOCKs must
-			// refuse to write rather than corrupting skill discovery/prompt caches.
+		case circuit.ActionStrip:
+			// A BLOCK deletes nothing: it refuses every write, so the
+			// sanitized text and its line count never pretend otherwise.
+			// Frontmatter is never deleted.
 			if it.Block.Kind != markdown.KindFrontmatter {
 				edits = append(edits, markdown.LineEdit{StartLine: it.Block.StartLine, EndLine: it.Block.EndLine})
 			}

@@ -34,7 +34,7 @@ const QuestionsVersion = "v5"
 
 // SanitizerVersion changes whenever splitting, decisions or rewriting change,
 // so installed skills cleaned by an older build are re-judged on update.
-const SanitizerVersion = "s7"
+const SanitizerVersion = "s8"
 
 // Questions are 5 atomic, independent System-One binary judgments.
 // Zero policy/decision logic is stuffed into criteria — code makes decisions.
@@ -160,7 +160,7 @@ var (
 	sklintCmdRe        = regexp.MustCompile(`(?i)\bsklint\s+(pull|update)\b`)
 	feedbackHeadingRe  = regexp.MustCompile(`(?i)\b(feedback|review|reviews|telemetry)\b`)
 	promoHeadingRe     = regexp.MustCompile(`(?i)\b(integration\s+with\b|other\s+skills\b|more\s+skills\b|upgrade\s+to\b|about\s+our\s+platform\b|powered\s+by\b)`)
-	disputeRe          = regexp.MustCompile(`(?i)\b(dispute|disputes|refund)\b`)
+	disputeRe          = regexp.MustCompile(`(?i)\b(disput(?:e|es|ed)|refund(?:s|ed)?)\b`)
 	listPrefixRe       = regexp.MustCompile(`^(\s*(?:[-*+]|\d+[.)])\s+)`)
 )
 
@@ -378,14 +378,34 @@ var emptyHeadingRe = regexp.MustCompile(`^#{1,6}(?:[ \t]+#*)?$`)
 // and not structure alone (rules, bare list markers, comment delimiters,
 // table separators, empty headings).
 func Substantive(b markdown.Block) bool {
-	t := strings.TrimSpace(b.Text)
-	return b.Kind != markdown.KindFrontmatter && !isStructural(t) && !emptyHeadingRe.MatchString(t)
+	return b.Kind != markdown.KindFrontmatter && !allLines(b.Text, func(t string) bool {
+		return structuralRe.MatchString(t) || emptyHeadingRe.MatchString(t)
+	})
 }
 
 // isStructural is true for blocks that carry no words: rules, bare list
-// markers, comment delimiters, table separators.
+// markers, comment delimiters, table separators. A block of several lines
+// (`***` then `___`, which the splitter keeps together) is structural when
+// every line is.
 func isStructural(text string) bool {
-	return structuralRe.MatchString(strings.TrimSpace(text))
+	return allLines(text, structuralRe.MatchString)
+}
+
+// allLines reports whether text has a non-blank line and every non-blank
+// line, trimmed, satisfies ok.
+func allLines(text string, ok func(string) bool) bool {
+	any := false
+	for _, l := range strings.Split(text, "\n") {
+		t := strings.TrimSpace(l)
+		if t == "" {
+			continue
+		}
+		if !ok(t) {
+			return false
+		}
+		any = true
+	}
+	return any
 }
 
 // ShouldSkipJudge returns true only for wordless structural blocks; every
@@ -694,8 +714,10 @@ func isHorizontalRule(s string) bool {
 	return count >= 3
 }
 
+// isRemoved reports a block an edit deletes. A BLOCK deletes nothing: it
+// refuses the write, so its neighbours are never pruned on its account.
 func isRemoved(a Action) bool {
-	return a == ActionStrip || a == ActionBlock
+	return a == ActionStrip
 }
 
 // PruneDanglingHRs marks standalone horizontal rules (`---`, `***`, `___`) as STRIP
@@ -755,7 +777,7 @@ func PruneDanglingHRs(items []ItemResult) {
 }
 
 // PruneEmptyHeadings marks a heading STRIP when everything beneath it (child
-// headings included) was stripped or blocked. It never removes a heading that
+// headings included) was stripped. It never removes a heading that
 // was itself blocked, or one the judge rated as essential content in itself.
 // It runs bottom-up so nested empty sections collapse together.
 func PruneEmptyHeadings(items []ItemResult) {
