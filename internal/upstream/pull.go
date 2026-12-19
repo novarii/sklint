@@ -389,20 +389,37 @@ func writeAtomicMode(path string, data []byte, mode os.FileMode, keepMode bool) 
 // short read-modify-write and returns its release. On Unix it is an OS
 // advisory lock (flock), released by the kernel if the process dies.
 func LockLockfile(path string) (func(), error) {
-	path, err := RealPath(path)
+	if err := CheckLockfilePaths(path); err != nil {
+		return nil, err
+	}
+	real, _ := RealPath(path)
+	if err := os.MkdirAll(filepath.Dir(real), 0o755); err != nil {
+		return nil, err
+	}
+	return lockFile(LockFilePath(path), 30*time.Second)
+}
+
+// LockFilePath is the file LockLockfile locks for the lockfile at path:
+// next to the file a symlinked lockfile points at. (A broken link: next to
+// the link, though LockLockfile refuses it.)
+func LockFilePath(path string) string {
+	if real, err := RealPath(path); err == nil {
+		path = real
+	}
+	return path + ".lock"
+}
+
+// CheckLockfilePaths is LockLockfile's side-effect-free preflight: the
+// lockfile and its lock must each be a regular file or missing.
+func CheckLockfilePaths(path string) error {
+	real, err := RealPath(path)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	if err := regularOrMissing(path); err != nil {
-		return nil, err
+	if err := regularOrMissing(real); err != nil {
+		return err
 	}
-	if err := regularOrMissing(path + ".lock"); err != nil {
-		return nil, err
-	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		return nil, err
-	}
-	return lockFile(path+".lock", 30*time.Second)
+	return regularOrMissing(LockFilePath(path))
 }
 
 // ExpandPath expands a leading ~ or ~/ to the home directory. The rest is

@@ -1315,7 +1315,7 @@ func checkOutputs(named map[string]string) error {
 func checkRunOutputs(cf commonFlags, lf *upstream.Lockfile, named map[string]string) error {
 	named["--html"], named["--lockfile"] = cf.htmlOut, cf.lockfile
 	if cf.lockfile != "" {
-		named["--lockfile lock"] = cf.lockfile + ".lock"
+		named["--lockfile lock"] = upstream.LockFilePath(cf.lockfile)
 	}
 	if lf != nil {
 		for n, e := range lf.Skills {
@@ -1816,7 +1816,7 @@ func commitSkill(c skillCommit) (bool, error) {
 	}
 	// Outputs may have appeared since the run checked them (a new symlink,
 	// a lockfile moved into place): check again under the lock.
-	if err := checkOutputs(map[string]string{"skill " + c.name: dest, "--lockfile": c.lockPath}); err != nil {
+	if err := checkOutputs(map[string]string{"skill " + c.name: dest, "--lockfile": c.lockPath, "--lockfile lock": upstream.LockFilePath(c.lockPath)}); err != nil {
 		return false, err
 	}
 	// Write and restore the file itself, never replacing a symlink with a copy.
