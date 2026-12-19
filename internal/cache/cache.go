@@ -40,11 +40,17 @@ type Store struct {
 	mem map[string]Entry
 }
 
+// DefaultDir is SKLINT_CACHE_DIR (trimmed, a leading ~ or ~/ expanded, as
+// SKLINT_LOCKFILE is) or the user cache directory's sklint.
 func DefaultDir() string {
-	if d := os.Getenv("SKLINT_CACHE_DIR"); d != "" {
-		if strings.HasPrefix(d, "~/") {
+	if d := strings.TrimSpace(os.Getenv("SKLINT_CACHE_DIR")); d != "" {
+		if d == "~" || strings.HasPrefix(d, "~/") {
 			if home, err := os.UserHomeDir(); err == nil {
-				d = filepath.Join(home, d[2:])
+				d = strings.TrimRight(home, `/\`) + string(filepath.Separator) + strings.TrimPrefix(strings.TrimPrefix(d, "~"), "/")
+				d = strings.TrimRight(d, `/\`)
+				if d == "" {
+					d = home
+				}
 			}
 		}
 		return d
@@ -186,11 +192,14 @@ func (g *Group) Do(key string, fn func() (Entry, error)) (Entry, error) {
 	g.m[key] = f
 	g.mu.Unlock()
 
+	// Released however fn ends (a panic too), so no waiter hangs and the
+	// key is free for the next call.
+	defer func() {
+		g.mu.Lock()
+		delete(g.m, key)
+		g.mu.Unlock()
+		f.wg.Done()
+	}()
 	f.val, f.err = fn()
-	f.wg.Done()
-
-	g.mu.Lock()
-	delete(g.m, key)
-	g.mu.Unlock()
 	return f.val, f.err
 }
