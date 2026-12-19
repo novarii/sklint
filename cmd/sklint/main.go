@@ -976,8 +976,9 @@ func runLint(args []string, stripMode bool) error {
 			if err := writeSanitized(w, rep); err != nil {
 				failed(err)
 			}
-		case emptied(rep):
-			failed(errEmptied)
+		case checkInstall(rep.Input, rep.AfterMD, "") != nil:
+			// To stdout or --json: refused exactly as a write would be.
+			failed(checkInstall(rep.Input, rep.AfterMD, ""))
 		case !cf.jsonOut:
 			if _, err := io.WriteString(os.Stdout, rep.AfterMD); err != nil {
 				return fmt.Errorf("writing sanitized output: %w", err)
@@ -1070,11 +1071,6 @@ func checkDest(path string) error {
 // errEmptied refuses to write a skill sanitizing emptied: lint still reports
 // the findings, but nothing replaces a skill with an empty file.
 var errEmptied = errors.New("sanitizing removed everything; refusing to write an empty skill")
-
-// emptied reports whether sanitizing removed a non-empty document entirely.
-func emptied(rep render.Report) bool {
-	return strings.TrimSpace(rep.AfterMD) == "" && strings.TrimSpace(rep.Input) != ""
-}
 
 // checkInstall is the one side-effect-free check every install makes before
 // writing (pull, update and strip -w/-o; dry runs too): input is the judged
