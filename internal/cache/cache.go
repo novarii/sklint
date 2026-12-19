@@ -13,6 +13,7 @@ import (
 	"github.com/novarii/sklint/internal/circuit"
 	"github.com/novarii/sklint/internal/jsonx"
 	"github.com/novarii/sklint/internal/markdown"
+	"github.com/novarii/sklint/internal/upstream"
 )
 
 type Entry struct {
@@ -67,6 +68,10 @@ func New(dir string) *Store {
 	if dir == "" {
 		dir = DefaultDir()
 	}
+	// Resolved physically (symlinks before `..`, as the OS does) before the
+	// namespace is joined: Join would collapse `link/..` lexically, and
+	// reads, writes and clear would land elsewhere than the OS path.
+	dir = upstream.Canonical(dir)
 	return &Store{dir: dir, mem: make(map[string]Entry, 256)}
 }
 
