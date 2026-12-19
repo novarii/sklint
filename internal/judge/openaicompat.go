@@ -90,7 +90,9 @@ func (j *OpenAICompatJudge) Evaluate(ctx context.Context, b markdown.Block, qs [
 		return Result{}, fmt.Errorf("%s structured output: %w", j.provider, err)
 	}
 	if err := json.Unmarshal([]byte(content), &parsed); err != nil {
-		return Result{}, fmt.Errorf("%s failed parsing structured output %q: %w", j.provider, content, err)
+		// Never echo the model's output: it can be megabytes, and it
+		// carries the skill text and whatever the model made of it.
+		return Result{}, fmt.Errorf("%s structured output is not a JSON object (%d bytes)", j.provider, len(content))
 	}
 	got := make(map[string]*float64, len(qs))
 	for _, q := range qs {

@@ -24,8 +24,9 @@ type Entry struct {
 // entries written under looser rules are never reused. f2: answers must be
 // complete (an older build cached missing answers as 0). f3: no key may
 // repeat anywhere in a reply or entry. f4: nor repeat but for case. f5:
-// "answers" and "nouls" must agree; key fields are length-prefixed.
-const FormatVersion = "f5"
+// "answers" and "nouls" must agree; key fields are length-prefixed. f6:
+// they must agree whenever both are present, an empty or null one too.
+const FormatVersion = "f6"
 
 // namespace is sklint's own directory under the cache root; cache clear
 // removes only this, so a shared root (SKLINT_CACHE_DIR) is safe.

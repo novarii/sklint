@@ -63,8 +63,8 @@ func cacheFile(t *testing.T, key string, raw string, version string) string {
 }
 
 func TestCacheRejectsNestedDuplicatesAndOldFormat(t *testing.T) {
-	if cache.FormatVersion != "f5" {
-		t.Fatalf("FormatVersion = %s, want f5", cache.FormatVersion)
+	if cache.FormatVersion != "f6" {
+		t.Fatalf("FormatVersion = %s, want f6", cache.FormatVersion)
 	}
 	key := cache.Key("p", "m", markdown.Block{Kind: markdown.KindBlock, Text: "z"})
 	dir := cacheFile(t, key, `{"model":"m","scores":{"a":0.9},"scores":{"a":0.1}}`, "")

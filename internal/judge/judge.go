@@ -298,7 +298,11 @@ func secrets(apiKey string) []string {
 	for _, p := range BuiltinProviders {
 		out = append(out, strings.TrimSpace(os.Getenv(p.EnvKey)))
 	}
-	return slices.DeleteFunc(out, func(s string) bool { return len(s) < minSecretLen })
+	out = slices.DeleteFunc(out, func(s string) bool { return len(s) < minSecretLen })
+	// Longest first: a key that is a prefix of another must not replace
+	// the start of the longer one and leave its suffix in the message.
+	slices.SortStableFunc(out, func(a, b string) int { return len(b) - len(a) })
+	return out
 }
 
 // redacting wraps a judge so no error it returns carries an API key: a

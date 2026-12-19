@@ -28,9 +28,23 @@ type sysOneNoulSchema struct {
 }
 
 type sysOneResponse struct {
-	Model   string    `json:"model"`
-	Answers answerMap `json:"answers"`
-	Nouls   answerMap `json:"nouls"`
+	Model string `json:"model"`
+	// An answer set given as {} or null is present, and must agree with
+	// the other one, never be ignored.
+	Answers answerSet `json:"answers"`
+	Nouls   answerSet `json:"nouls"`
+}
+
+// answerSet is an answers field: whether the reply had it at all (null
+// included), and its answers.
+type answerSet struct {
+	present bool
+	m       answerMap
+}
+
+func (a *answerSet) UnmarshalJSON(raw []byte) error {
+	a.present = true // called for null too: the field is there
+	return a.m.UnmarshalJSON(raw)
 }
 
 // answerMap is an answers object in which no question appears twice.
@@ -71,13 +85,15 @@ func (j *SystemOneJudge) Evaluate(ctx context.Context, b markdown.Block, qs []ci
 	if err := j.post(ctx, j.provider+" evaluate failed", j.provider+" invalid JSON response", j.bearer(), req, &resp); err != nil {
 		return Result{}, err
 	}
-	src := resp.Answers
+	var src answerMap
 	switch {
-	case len(src) == 0:
-		src = resp.Nouls
-	case len(resp.Nouls) > 0 && !maps.EqualFunc(nouls(resp.Answers), nouls(resp.Nouls), sameNoul):
+	case resp.Answers.present && resp.Nouls.present && !maps.EqualFunc(nouls(resp.Answers.m), nouls(resp.Nouls.m), sameNoul):
 		// Two answer sets that disagree: neither is the answer.
 		return Result{}, fmt.Errorf("%s response has \"answers\" and \"nouls\" that disagree", j.provider)
+	case resp.Answers.present:
+		src = resp.Answers.m
+	case resp.Nouls.present:
+		src = resp.Nouls.m
 	}
 	return j.result(qs, nouls(src), resp.Model)
 }

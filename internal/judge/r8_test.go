@@ -56,8 +56,8 @@ func TestCacheKeyFieldsAreDelimited(t *testing.T) {
 	if cache.Key("p", "m", a) == cache.Key("p", "m", b) {
 		t.Fatal("NUL inside a field collides with the separator")
 	}
-	if cache.FormatVersion != "f5" {
-		t.Fatalf("FormatVersion = %s, want f5", cache.FormatVersion)
+	if cache.FormatVersion != "f6" { // r9: f6 (answers/nouls presence)
+		t.Fatalf("FormatVersion = %s, want f6", cache.FormatVersion)
 	}
 }
 
