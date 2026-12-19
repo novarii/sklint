@@ -44,7 +44,7 @@ func WriteHTML(reports []Report, outPath string) error {
 					fmt.Fprintf(&tabs, `<span class="pill pill-%s">%d %s</span>`, p.class, n, strings.ToLower(p.action))
 				}
 			}
-			if changed == 0 {
+			if changed == 0 && rep.InstallError == "" {
 				tabs.WriteString(`<span class="pill pill-ok">clean</span>`)
 			}
 		}
