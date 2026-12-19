@@ -678,6 +678,9 @@ func analyzeOnce(ctx context.Context, label, source string, opts circuit.Options
 		return render.Report{}, fmt.Errorf("hidden or control characters outside any judged block; refusing")
 	}
 
+	// A list item is never removed from under content it owns; then the
+	// structure removals left empty or dangling goes.
+	circuit.GuardOwned(results)
 	circuit.PruneArtifacts(results, opts.Mode)
 
 	counts := map[string]int{"BLOCK": 0, "REWRITE": 0, "STRIP": 0, "REVIEW": 0, "KEEP": 0}

@@ -5,6 +5,7 @@ import (
 	"net/url"
 	"regexp"
 	"slices"
+	"sort"
 	"strings"
 	"unicode"
 
@@ -821,6 +822,46 @@ func PruneEmptyHeadings(items []ItemResult) {
 				Rule:   "g_prune_empty_heading",
 				Note:   "All blocks under this heading were stripped.",
 			}
+		}
+	}
+}
+
+// GuardOwned keeps list items from being removed out from under what they
+// own. A STRIP or REWRITE of a block that owns blocks which survive (nested
+// items, continuation paragraphs, lazy lines, code in the item) would
+// re-parent them, or turn an indented continuation into a code block: it
+// becomes a REVIEW (g_review_owned). When everything the block owns is
+// stripped too, the whole subtree is removed together. Ownership is the
+// splitter's (markdown.Block.OwnerLine); items are in document order, so
+// one pass from the end settles descendants before their owners.
+func GuardOwned(items []ItemResult) {
+	ownerOf := func(i int) int {
+		line := items[i].Block.OwnerLine
+		if line == 0 {
+			return -1
+		}
+		// The block holding the marker line: the last one starting at or
+		// before it, among the blocks before i.
+		j := sort.Search(i, func(k int) bool { return items[k].Block.StartLine > line }) - 1
+		if j < 0 || items[j].Block.EndLine < line {
+			return -1
+		}
+		return j
+	}
+	live := make([]bool, len(items)) // a descendant survives
+	for i := len(items) - 1; i >= 0; i-- {
+		act := items[i].Decision.Action
+		if live[i] && (act == ActionStrip || act == ActionRewrite) {
+			items[i].Decision = Decision{
+				Action: ActionReview,
+				Rule:   "g_review_owned",
+				Note:   fmt.Sprintf("Flagged (%s by %s), but this list item owns content that stays (nested items or continuation text): removing or replacing it alone would re-parent or re-format that content. Review it by hand.", act, items[i].Decision.Rule),
+				Trace:  items[i].Decision.Trace,
+			}
+			act = ActionReview
+		}
+		if p := ownerOf(i); p >= 0 {
+			live[p] = live[p] || live[i] || act != ActionStrip
 		}
 	}
 }

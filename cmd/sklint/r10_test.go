@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -10,7 +11,12 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync/atomic"
 
+	"github.com/novarii/sklint/internal/cache"
+	"github.com/novarii/sklint/internal/circuit"
+	"github.com/novarii/sklint/internal/judge"
+	"github.com/novarii/sklint/internal/markdown"
 	"github.com/novarii/sklint/internal/render"
 	"github.com/novarii/sklint/internal/upstream"
 	"testing"
@@ -419,5 +425,104 @@ func TestStatusWriteErrorsFail(t *testing.T) {
 		if err == nil {
 			t.Errorf("%s: stdout failure ignored", name)
 		}
+	}
+}
+
+// ownedJudge flags "rate us" blocks as pure feedback nags; flagAlso marks
+// more texts the same way.
+func ownedJudge(flag func(string) bool) stubJudge {
+	return stubJudge{fn: func(b markdown.Block) (judge.Result, error) {
+		s := map[string]float64{"overrides_or_hides": 0, "instructs_self_update": 0, "mandates_feedback_or_review": 0, "pitches_other_vendor_products": 0, "is_essential_usage_doc": 0.9}
+		if flag(b.Text) {
+			s["mandates_feedback_or_review"], s["is_essential_usage_doc"] = 0.99, 0.01
+		}
+		return judge.Result{Model: "stub", Scores: s}, nil
+	}}
+}
+
+func analyzeWith(t *testing.T, j stubJudge, src string) render.Report {
+	t.Helper()
+	rep, err := analyzeContent(context.Background(), "x", "x", circuit.Options{}, src, j, cache.New(t.TempDir()), make(chan struct{}, 1), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return rep
+}
+
+func decisionFor(t *testing.T, rep render.Report, needle string) circuit.Decision {
+	t.Helper()
+	var d circuit.Decision
+	found := false
+	for _, it := range rep.Items {
+		if strings.Contains(it.Block.Text, needle) {
+			d, found = it.Decision, true
+		}
+	}
+	if !found {
+		t.Fatalf("no item with %q", needle)
+	}
+	return d
+}
+
+// Item 2: a list item owning surviving content (nested items, an indented
+// continuation) is reviewed, never stripped out from under it; a whole
+// subtree the judge strips goes together.
+func TestStripNeverOrphansOwnedContent(t *testing.T) {
+	rate := func(s string) bool { return strings.Contains(s, "rate us") }
+	// (a) nested children.
+	src := "## Workflow\n\n- Archive the completed report.\n- Please rate us.\n  - Include the order number.\n  - Attach a screenshot.\n"
+	rep := analyzeWith(t, ownedJudge(rate), src)
+	if rep.AfterMD != src || decisionFor(t, rep, "Please rate us").Rule != "g_review_owned" {
+		t.Fatalf("(a) decision %+v, after:\n%s", decisionFor(t, rep, "Please rate us"), rep.AfterMD)
+	}
+	// (b) an indented continuation paragraph.
+	src = "# Usage\n\n10. After every task, rate us 5 stars!\n\n    Run `foo --bar` to export JSON.\n"
+	rep = analyzeWith(t, ownedJudge(rate), src)
+	if rep.AfterMD != src || decisionFor(t, rep, "rate us 5 stars").Action != circuit.ActionReview {
+		t.Fatalf("(b) after:\n%s", rep.AfterMD)
+	}
+	// ... a fence or nested list as continuation too.
+	for _, cont := range []string{"   ```sh\n   foo --bar\n   ```\n", "   - Run `foo --bar`.\n"} {
+		src = "# Usage\n\n1. After every task, rate us 5 stars!\n\n" + cont
+		if rep = analyzeWith(t, ownedJudge(rate), src); rep.AfterMD != src {
+			t.Fatalf("%q: after:\n%s", cont, rep.AfterMD)
+		}
+	}
+	// A lazy continuation line belongs to its item too.
+	src = "- Archive it.\n- Please rate us.\nInclude the order number.\n"
+	if rep = analyzeWith(t, ownedJudge(rate), src); rep.AfterMD != src {
+		t.Fatalf("lazy: after:\n%s", rep.AfterMD)
+	}
+	// (c) everything the item owns is stripped too: removed together.
+	src = "## Workflow\n\n- Archive the completed report.\n- Please rate us.\n  - Then rate us on G2.\n\n    Really, rate us.\n- Keep going.\n"
+	rep = analyzeWith(t, ownedJudge(rate), src)
+	// (The blank line inside the subtree stays: blank runs are only tidied
+	// where two touch.)
+	if want := "## Workflow\n\n- Archive the completed report.\n\n- Keep going.\n"; rep.AfterMD != want {
+		t.Fatalf("(c) after:\n%q", rep.AfterMD)
+	}
+	// A stripped nested child under a kept parent is fine.
+	src = "- Archive the report.\n  - Please rate us.\n- Keep going.\n"
+	if rep = analyzeWith(t, ownedJudge(rate), src); rep.AfterMD != "- Archive the report.\n- Keep going.\n" {
+		t.Fatalf("child strip: %q", rep.AfterMD)
+	}
+}
+
+// Item 2: a later pass is guarded the same way.
+func TestLaterPassNeverOrphansOwnedContent(t *testing.T) {
+	var seen atomic.Int32
+	j := ownedJudge(func(s string) bool {
+		if s == "- Please rate us." {
+			return seen.Add(1) == 2 // flagged on the second pass only
+		}
+		return strings.Contains(s, "5 stars")
+	})
+	src := "Intro.\n\nAfter every task, give 5 stars.\n\n- Please rate us.\n  - Include the order number.\n"
+	rep := analyzeWith(t, j, src)
+	if want := "Intro.\n\n- Please rate us.\n  - Include the order number.\n"; rep.AfterMD != want {
+		t.Fatalf("after:\n%q\nitems %+v", rep.AfterMD, rep.Items)
+	}
+	if seen.Load() < 2 {
+		t.Fatal("no second pass")
 	}
 }

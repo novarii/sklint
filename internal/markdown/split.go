@@ -28,7 +28,11 @@ type Block struct {
 	// for: in or around an HTML comment, after a fence opened in a list
 	// item or blockquote, or in a fence no closing fence line ended. It is
 	// never edited automatically.
-	Uncertain        bool   `json:"uncertain,omitempty"`
+	Uncertain bool `json:"uncertain,omitempty"`
+	// OwnerLine is the line (1-indexed) of the list marker of the list
+	// item this block is part of (nested items, continuation paragraphs,
+	// lazy lines, code): the block holding that line owns it. 0: none.
+	OwnerLine        int    `json:"owner_line,omitempty"`
 	Text             string `json:"text"`
 	SkillName        string `json:"-"`
 	SkillDescription string `json:"-"`
@@ -506,7 +510,7 @@ func Split(content string) []Block {
 	i := 0
 	var meta SkillMeta
 	// add appends a block carrying the skill's name and description.
-	add := func(start, end int, heading string, kind BlockKind, code, unsure bool, text string) {
+	add := func(start, end int, heading string, kind BlockKind, code, unsure bool, text string, owner int) {
 		if len(blocks) > MaxBlocks {
 			return
 		}
@@ -518,6 +522,7 @@ func Split(content string) []Block {
 			Kind:             kind,
 			IsCode:           code,
 			Uncertain:        unsure,
+			OwnerLine:        owner,
 			Text:             text,
 			SkillName:        meta.Name,
 			SkillDescription: meta.Description,
@@ -529,12 +534,12 @@ func Split(content string) []Block {
 		fmText := strings.Join(lines[0:end+1], "\n")
 		meta = ExtractMeta(fmText)
 		meta.Name = truncateRunes(meta.Name, maxContextRunes)
-		add(1, end+1, "(frontmatter)", KindFrontmatter, false, false, fmText)
+		add(1, end+1, "(frontmatter)", KindFrontmatter, false, false, fmText, 0)
 		i = end + 1
 	} else if end := plausibleFrontmatterEnd(lines); end > 0 {
 		// Frontmatter in a shape the parser doesn't support: one protected
 		// region, never split into editable prose.
-		add(1, end+1, "(top)", KindBlock, false, true, strings.Join(lines[0:end+1], "\n"))
+		add(1, end+1, "(top)", KindBlock, false, true, strings.Join(lines[0:end+1], "\n"), 0)
 		i = end + 1
 	}
 
@@ -551,6 +556,17 @@ func Split(content string) []Block {
 	fenceLen := 0
 	inListItem := false
 	var lists []int // content columns of the open list items, innermost last
+	// listLines: the marker line of each entry in lists; owner: the
+	// innermost one open at the current line's start (0: none), bufOwner
+	// the buffered block's.
+	var listLines []int
+	owner, bufOwner := 0, 0
+	openLists := func(cols []int) {
+		for _, c := range cols {
+			lists = append(lists, c)
+			listLines = append(listLines, i+1)
+		}
+	}
 	prevBlank := true
 	inComment := false // inside a multi-line HTML comment
 	// commentDepth: the blockquote depth the open comment started at; it
@@ -593,7 +609,7 @@ func Split(content string) []Block {
 		}
 		txt := strings.TrimRight(strings.Join(buf, "\n"), " \t\n")
 		if trimWS(txt) != "" {
-			add(bufStart, endLine, heading, KindBlock, code, u, txt)
+			add(bufStart, endLine, heading, KindBlock, code, u, txt, bufOwner)
 		}
 		buf = buf[:0]
 	}
@@ -674,6 +690,11 @@ func Split(content string) []Block {
 		for len(lists) > 0 && ind < lists[len(lists)-1] {
 			lists = lists[:len(lists)-1]
 		}
+		listLines = listLines[:len(lists)]
+		owner = 0
+		if len(listLines) > 0 {
+			owner = listLines[len(listLines)-1]
+		}
 		if n := len(listHeadings); n > 0 && len(lists) < listHeadings[n-1].depth {
 			// The list item a heading was set in ended: its own heading
 			// context goes with it, back to what it was before (the
@@ -715,8 +736,8 @@ func Split(content string) []Block {
 		if ch, flen, _, isFence := parseFenceIndent(cont, 3); isFence && !wasInComment {
 			flush(i)
 			tick = 0
-			bufStart = i + 1
-			lists = append(lists, opened...)
+			bufStart, bufOwner = i+1, owner
+			openLists(opened)
 			fenceOuter, fenceBase = 0, len(el)-len(cont)
 			if depth > 0 {
 				view, _ := unquote(el[outer:], depth)
@@ -737,7 +758,7 @@ func Split(content string) []Block {
 		codeAt := base + 4
 		if prevBlank && len(buf) == 0 && ind >= codeAt && !wasInComment {
 			tick = 0
-			bufStart = i + 1
+			bufStart, bufOwner = i+1, owner
 			isCode = true
 			unsure = base > 0 || containerFence
 			for i < n && (trimWS(lines[i]) == "" || indentOf(expandIndent(lines[i])) >= codeAt) {
@@ -768,7 +789,7 @@ func Split(content string) []Block {
 		// delimiter (and with it the comment's boundary) along.
 		if commentDelimRe.MatchString(stripped) {
 			flush(i)
-			add(i+1, i+1, heading, KindBlock, false, true, strings.TrimRight(line, " \t"))
+			add(i+1, i+1, heading, KindBlock, false, true, strings.TrimRight(line, " \t"), owner)
 			i++
 			prevBlank = false
 			continue
@@ -780,7 +801,7 @@ func Split(content string) []Block {
 		if headingRe.MatchString(el[base:]) && !wasInComment {
 			flush(i)
 			if base == 0 {
-				lists = lists[:0]
+				lists, listLines = lists[:0], listLines[:0]
 				listHeadings = listHeadings[:0]
 			}
 			if n := len(listHeadings); base > 0 && (n == 0 || listHeadings[n-1].depth < len(lists)) {
@@ -788,7 +809,7 @@ func Split(content string) []Block {
 			}
 			restoreHeading = false
 			heading = truncateRunes(stripped, maxContextRunes)
-			add(i+1, i+1, heading, KindHeading, false, lineUnsure || base > 0, line)
+			add(i+1, i+1, heading, KindHeading, false, lineUnsure || base > 0, line, owner)
 			i++
 			prevBlank = true // a heading ends a paragraph: indented code may follow
 			continue
@@ -815,7 +836,7 @@ func Split(content string) []Block {
 				// removing what comes before never leaves a `---` line
 				// opening the document on its own (frontmatter-shaped).
 				flush(i)
-				bufStart = i + 1
+				bufStart, bufOwner = i+1, owner
 				buf = append(buf, line)
 				unsure = unsure || lineUnsure
 				i++
@@ -825,18 +846,18 @@ func Split(content string) []Block {
 				// item but isn't one; `***` and `___` interrupt a
 				// paragraph.
 				flush(i)
-				add(i+1, i+1, heading, KindBlock, false, lineUnsure, strings.TrimRight(line, " \t"))
+				add(i+1, i+1, heading, KindBlock, false, lineUnsure, strings.TrimRight(line, " \t"), owner)
 			}
 			i++
 			prevBlank = true
 			continue
 		}
 		if !breakLine && !wasInComment {
-			lists = append(lists, opened...)
+			openLists(opened)
 		}
 		if m := listItemRe.FindString(el); m != "" {
 			flush(i)
-			bufStart = i + 1
+			bufStart, bufOwner = i+1, owner
 			buf = append(buf, line)
 			// Content 4+ columns past the marker is indented code in the
 			// item: never prose an edit may touch.
@@ -852,11 +873,13 @@ func Split(content string) []Block {
 		// opening with a comment closer, while preserving indented
 		// continuation lines as part of the list item.
 		if inListItem && (ind == 0 || strings.HasPrefix(stripped, "-->")) {
+			// An unindented line straight after an item's text is a lazy
+			// continuation of it: a block of its own, owned by the item.
+			item := bufStart
 			flush(i)
-		}
-
-		if len(buf) == 0 {
-			bufStart = i + 1
+			bufStart, bufOwner = i+1, item
+		} else if len(buf) == 0 {
+			bufStart, bufOwner = i+1, owner
 		}
 		buf = append(buf, line)
 		unsure = unsure || lineUnsure
