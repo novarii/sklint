@@ -81,7 +81,7 @@ func parseFlags(name string, args []string, extra func(*flag.FlagSet)) (*flag.Fl
 		os.Exit(0)
 	}
 	if err != nil {
-		return nil, cf, exitError{2, err.Error()}
+		return nil, cf, usageError("%v", err)
 	}
 	cf.lockfile = upstream.ExpandPath(cf.lockfile)
 	cf.htmlOut = upstream.ExpandPath(cf.htmlOut)
@@ -255,7 +255,7 @@ func main() {
 	case "update":
 		err = runUpdate(args)
 	case "providers":
-		runProviders()
+		err = runProviders(args)
 	case "cache":
 		err = runCache(args)
 	case "-h", "--help", "help":
@@ -285,26 +285,48 @@ type exitError struct {
 
 func (e exitError) Error() string { return e.msg }
 
-func runProviders() {
+// usageError is a command-line mistake: exit 2, before anything runs.
+func usageError(format string, a ...any) error {
+	return exitError{2, fmt.Sprintf(format, a...)}
+}
+
+// isHelp reports a help flag.
+func isHelp(a string) bool { return a == "-h" || a == "-help" || a == "--help" }
+
+func runProviders(args []string) error {
+	if len(args) == 1 && isHelp(args[0]) {
+		fmt.Println("usage: sklint providers   (list the built-in decision-model backends)")
+		return nil
+	}
+	if len(args) > 0 {
+		return usageError("providers takes no arguments or flags (got %q)", args[0])
+	}
 	fmt.Printf("%-14s %-14s %-28s %-20s %s\n", "PROVIDER", "DRIVER", "DEFAULT MODEL", "ENV VAR", "NOTES")
 	for _, p := range judge.BuiltinProviders {
 		fmt.Printf("%-14s %-14s %-28s %-20s %s\n", p.Name, p.Driver, p.DefaultMod, p.EnvKey, p.Description)
 	}
+	return nil
 }
 
 func runCache(args []string) error {
-	store := cache.New("")
-	if len(args) > 0 && args[0] == "clear" {
-		if err := store.Clear(); err != nil {
-			return err
-		}
-		fmt.Println("cache cleared:", cache.DefaultDir())
+	// Help anywhere (`cache clear --help`) only prints help: nothing is cleared.
+	if slices.ContainsFunc(args, isHelp) {
+		fmt.Println("usage: sklint cache          print the cache directory\n       sklint cache clear    clear sklint's cached judgments")
 		return nil
 	}
-	if len(args) > 0 {
-		return fmt.Errorf("unknown cache command %q (expected: sklint cache [clear])", args[0])
+	switch {
+	case len(args) == 0:
+		fmt.Println("cache dir:", cache.DefaultDir())
+		return nil
+	case args[0] != "clear":
+		return usageError("unknown cache command %q (expected: sklint cache [clear])", args[0])
+	case len(args) > 1:
+		return usageError("cache clear takes no arguments (got %q)", args[1])
 	}
-	fmt.Println("cache dir:", cache.DefaultDir())
+	if err := cache.New("").Clear(); err != nil {
+		return err
+	}
+	fmt.Println("cache cleared:", cache.DefaultDir())
 	return nil
 }
 
@@ -827,14 +849,14 @@ func runLint(args []string, stripMode bool) error {
 	}
 	outFile = upstream.ExpandPath(outFile)
 	if writeInPlace && outFile != "" {
-		return fmt.Errorf("use either -w or -o, not both")
+		return usageError("use either -w or -o, not both")
 	}
 	mode, err := circuit.ParseMode(cf.mode)
 	if err != nil {
-		return err
+		return usageError("%v", err)
 	}
 	if fs.NArg() == 0 {
-		return fmt.Errorf("specify at least one SKILL.md file or directory")
+		return usageError("specify at least one SKILL.md file or directory")
 	}
 
 	found, err := scanSkills(fs.Args())
@@ -843,7 +865,7 @@ func runLint(args []string, stripMode bool) error {
 	}
 	files, skipped := found.files, found.skipped
 	if outFile != "" && len(files) > 1 {
-		return fmt.Errorf("-o can only be used with a single input file")
+		return usageError("-o can only be used with a single input file")
 	}
 	// -o naming the input itself (the same directory entry) is an in-place
 	// write, with its checks; another link to the same file is refused.
@@ -889,7 +911,7 @@ func runLint(args []string, stripMode bool) error {
 	}
 	toStdout := stripMode && !writeInPlace && outFile == ""
 	if toStdout && !cf.jsonOut && len(files) > 1 {
-		return fmt.Errorf("strip prints one sanitized file to stdout; pass -w to write several in place")
+		return usageError("strip prints one sanitized file to stdout; pass -w to write several in place")
 	}
 
 	j, err := newLazyJudge(cf)
@@ -1423,10 +1445,10 @@ func runPull(args []string) error {
 	}
 	mode, err := circuit.ParseMode(cf.mode)
 	if err != nil {
-		return err
+		return usageError("%v", err)
 	}
 	if fs.NArg() != 1 || outPath == "" {
-		return fmt.Errorf("usage: sklint pull [flags] <url> -o <dest-path> (one URL)")
+		return usageError("usage: sklint pull [flags] <url> -o <dest-path> (one URL)")
 	}
 	rawURL := fs.Arg(0)
 	// Stored absolute (or under ~/), so `sklint update` writes the same file from any directory.
@@ -1596,12 +1618,12 @@ func runUpdate(args []string) error {
 		return err
 	}
 	if fs.NArg() > 0 {
-		return fmt.Errorf("update takes no arguments; it refreshes every skill in %s", cf.lockfile)
+		return usageError("update takes no arguments; it refreshes every skill in %s", cf.lockfile)
 	}
 	keepExistingFM := fm.keepExisting()
 	mode, err := circuit.ParseMode(cf.mode)
 	if err != nil {
-		return err
+		return usageError("%v", err)
 	}
 	lf, err := upstream.LoadLockfile(cf.lockfile)
 	if err != nil {

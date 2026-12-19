@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"flag"
 	"net/http"
 	"net/http/httptest"
@@ -311,5 +312,51 @@ func TestDryRunMatchesRealRunLockDir(t *testing.T) {
 	}
 	if _, err := os.Stat(dest); err == nil {
 		t.Error("installed")
+	}
+}
+
+// Item 11: every usage error exits 2, and nothing runs.
+func TestUsageErrorsExit2(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("SKLINT_CACHE_DIR", filepath.Join(dir, "cache"))
+	in := filepath.Join(dir, "x.md")
+	_ = os.WriteFile(in, []byte("Run.\n"), 0o644)
+	lock := filepath.Join(dir, "lock.json")
+	for name, run := range map[string]func() error{
+		"lint no args":        func() error { return runLint([]string{"--lockfile", lock}, false) },
+		"strip no args":       func() error { return runLint([]string{"--lockfile", lock}, true) },
+		"pull without -o":     func() error { return runPull([]string{"--lockfile", lock, "https://x.example/SKILL.md"}) },
+		"pull two urls":       func() error { return runPull([]string{"--lockfile", lock, "-o", in, "a", "b"}) },
+		"update unexpected":   func() error { return runUpdate([]string{"--lockfile", lock, "unexpected"}) },
+		"providers --bogus":   func() error { return runProviders([]string{"--unknown"}) },
+		"providers extra":     func() error { return runProviders([]string{"extra"}) },
+		"cache unknown":       func() error { return runCache([]string{"unknown"}) },
+		"cache clear extra":   func() error { return runCache([]string{"clear", "extra"}) },
+		"strip -w and -o":     func() error { return runLint([]string{"--lockfile", lock, "-w", "-o", in + ".out", in}, true) },
+		"lint invalid mode":   func() error { return runLint([]string{"--lockfile", lock, "--mode", "bogus", in}, false) },
+		"pull invalid mode":   func() error { return runPull([]string{"--lockfile", lock, "--mode", "bogus", "-o", in, "u"}) },
+		"update invalid mode": func() error { return runUpdate([]string{"--lockfile", lock, "--mode", "bogus"}) },
+	} {
+		var err error
+		captureStdout(t, func() { err = run() })
+		var ee exitError
+		if !errors.As(err, &ee) || ee.code != 2 {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+}
+
+// Item 11: `cache clear` with anything after it (help included) clears
+// nothing.
+func TestCacheClearExtraArgsClearNothing(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("SKLINT_CACHE_DIR", dir)
+	keep := filepath.Join(dir, "sklint-judgments", "keep")
+	_ = os.MkdirAll(keep, 0o755)
+	for _, args := range [][]string{{"clear", "--help"}, {"clear", "-h"}, {"clear", "extra"}, {"--help", "clear"}} {
+		captureStderr(t, func() { captureStdout(t, func() { _ = runCache(args) }) })
+		if _, err := os.Stat(keep); err != nil {
+			t.Fatalf("%v cleared the cache", args)
+		}
 	}
 }
