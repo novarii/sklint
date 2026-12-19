@@ -7,8 +7,10 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/novarii/sklint/internal/cache"
 	"github.com/novarii/sklint/internal/circuit"
@@ -278,5 +280,56 @@ func TestScanMixesRelativeAndAbsolute(t *testing.T) {
 		if found, _ = scanSkills([]string{"hl"}); len(found.hardLinks) != 1 {
 			t.Fatalf("hard links: %+v", found)
 		}
+	}
+}
+
+// Item 15b: the output check is linear in the inputs (never input vs input).
+func TestCheckRunOutputsScales(t *testing.T) {
+	dir := t.TempDir()
+	named := map[string]string{"-o": ""}
+	for i := range 3000 {
+		p := filepath.Join(dir, "s", strconv.Itoa(i), "SKILL.md")
+		named["input "+p] = p
+	}
+	cf := commonFlags{lockfile: filepath.Join(dir, "lock.json"), htmlOut: filepath.Join(dir, "r.html")}
+	done := make(chan error, 1)
+	go func() { done <- checkRunOutputs(cf, nil, named) }()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("checkRunOutputs is quadratic in the inputs")
+	}
+}
+
+// Item 15d: no output lands on the lockfile's lock file.
+func TestOutputOnLockfileLockRefused(t *testing.T) {
+	dir := t.TempDir()
+	lock := filepath.Join(dir, "lock.json")
+	in := filepath.Join(dir, "x.md")
+	_ = os.WriteFile(in, []byte("Run.\n"), 0o644)
+	var hits int32
+	js := countingJudge(t, &hits, nil)
+	defer js.Close()
+	for name, run := range map[string]func() error{
+		"lint --html": func() error {
+			return runLint(append([]string{"--html", lock + ".lock", in}, judgeFlags(js, lock)...), false)
+		},
+		"strip -o": func() error {
+			return runLint(append([]string{"-o", lock + ".lock", in}, judgeFlags(js, lock)...), true)
+		},
+		"pull -o": func() error {
+			return runPull(append([]string{"https://x.example/SKILL.md", "-o", lock + ".lock"}, judgeFlags(js, lock)...))
+		},
+		"update --html": func() error { return runUpdate(append([]string{"--html", lock + ".lock"}, judgeFlags(js, lock)...)) },
+	} {
+		if err := run(); err == nil || !strings.Contains(err.Error(), "same file") {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	if hits != 0 {
+		t.Fatalf("judged %d", hits)
 	}
 }

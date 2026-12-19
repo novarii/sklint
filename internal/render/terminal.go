@@ -47,7 +47,30 @@ func Safe(s string) string {
 	return b.String()
 }
 
-func WriteTerminal(w io.Writer, rep Report, verbose bool) {
+// errWriter records the first write error; later writes are dropped.
+type errWriter struct {
+	w   io.Writer
+	err error
+}
+
+func (e *errWriter) Write(p []byte) (int, error) {
+	if e.err != nil {
+		return 0, e.err
+	}
+	n, err := e.w.Write(p)
+	e.err = err
+	return n, err
+}
+
+// WriteTerminal prints a report for the terminal. It returns the first
+// write error: a report that never reached its reader is a failure.
+func WriteTerminal(out io.Writer, rep Report, verbose bool) error {
+	w := &errWriter{w: out}
+	writeTerminal(w, rep, verbose)
+	return w.err
+}
+
+func writeTerminal(w io.Writer, rep Report, verbose bool) {
 	if rep.Error != "" {
 		fmt.Fprintf(w, "\n=== %s (%s · %s) ===\n", Safe(rep.Label), rep.Provider, Safe(rep.Model))
 		fmt.Fprintf(w, "ERROR: %s\n", Safe(rep.Error))

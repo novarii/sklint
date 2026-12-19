@@ -14,7 +14,6 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
-	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -993,7 +992,9 @@ func runLint(args []string, stripMode bool) error {
 			w = os.Stderr
 		}
 		for _, rep := range reports {
-			render.WriteTerminal(w, rep, cf.verbose)
+			if err := render.WriteTerminal(w, rep, cf.verbose); err != nil {
+				return fmt.Errorf("writing the report: %w", err)
+			}
 		}
 	}
 
@@ -1124,21 +1125,37 @@ func sameFile(a, b string) bool {
 	if a == "" || b == "" {
 		return false
 	}
-	if !upstream.HasDotDot(a) && !upstream.HasDotDot(b) && filepath.Clean(a) == filepath.Clean(b) {
+	return samePath(newPathInfo(a), newPathInfo(b))
+}
+
+// pathInfo is what sameFile needs to know about a path, worked out once.
+type pathInfo struct {
+	path, canon string
+	fi          os.FileInfo // nil: doesn't exist (or can't be read)
+	dotdot      bool
+}
+
+func newPathInfo(p string) pathInfo {
+	fi, err := os.Stat(p)
+	if err != nil {
+		fi = nil
+	}
+	return pathInfo{path: p, canon: upstream.Canonical(p), fi: fi, dotdot: upstream.HasDotDot(p)}
+}
+
+func samePath(a, b pathInfo) bool {
+	if !a.dotdot && !b.dotdot && filepath.Clean(a.path) == filepath.Clean(b.path) {
 		return true
 	}
-	ra, rb := upstream.Canonical(a), upstream.Canonical(b)
-	if ra == rb {
+	if a.canon == b.canon {
 		return true
 	}
-	fa, ea := os.Stat(a)
-	fb, eb := os.Stat(b)
-	if ea == nil && eb == nil {
-		return os.SameFile(fa, fb)
+	if a.fi != nil && b.fi != nil {
+		return os.SameFile(a.fi, b.fi)
 	}
 	// A path that doesn't exist yet may still name the other file on a
 	// case-insensitive volume (SKILL.md vs skill.md).
-	return strings.EqualFold(ra, rb) && caseInsensitiveAt(ra)
+	return strings.EqualFold(a.canon, b.canon) && caseInsensitiveAt(a.canon)
 }
 
 // caseInsensitiveAt reports whether the filesystem holding p (judged at its
@@ -1205,13 +1222,28 @@ func trackedName(name, dest string) string {
 }
 
 // checkOutputs refuses runs whose outputs would overwrite each other or an
-// input: an HTML report, lockfile, destination and inputs must all differ.
+// input: an HTML report, lockfile, its lock, a destination and inputs must
+// all differ. Inputs ("input ...") and tracked skills ("skill ...") are
+// compared with the outputs only, never with each other (the scan
+// deduplicated inputs; pairwise would be quadratic), and a tracked skill
+// only with --html and the lockfile files (pull and strip -o may rewrite
+// one). Each path is resolved once.
 func checkOutputs(named map[string]string) error {
-	type kv struct{ role, path string }
-	var list []kv
-	for role, p := range named {
-		if p != "" {
-			list = append(list, kv{role, p})
+	type entry struct {
+		role string
+		info pathInfo
+	}
+	var outs, ins []entry
+	for _, role := range slices.Sorted(maps.Keys(named)) {
+		p := named[role]
+		if p == "" {
+			continue
+		}
+		e := entry{role, newPathInfo(p)}
+		if strings.HasPrefix(role, "input ") || strings.HasPrefix(role, "skill ") {
+			ins = append(ins, e)
+		} else {
+			outs = append(outs, e)
 		}
 	}
 	// A report is never written through a link, or over anything but a
@@ -1223,11 +1255,19 @@ func checkOutputs(named map[string]string) error {
 			return fmt.Errorf("--html %s is not a regular file; refusing to replace it", h)
 		}
 	}
-	sort.Slice(list, func(i, j int) bool { return list[i].role < list[j].role })
-	for i := range list {
-		for j := i + 1; j < len(list); j++ {
-			if sameFile(list[i].path, list[j].path) {
-				return fmt.Errorf("%s and %s are the same file (%s)", list[i].role, list[j].role, list[i].path)
+	for i, o := range outs {
+		for _, other := range append(outs[i+1:len(outs):len(outs)], ins...) {
+			// A tracked skill is the destination a pull or strip -o may
+			// rewrite: only a report or the lockfile must never land on it.
+			if strings.HasPrefix(other.role, "skill ") && !strings.HasPrefix(o.role, "--") {
+				continue
+			}
+			if samePath(o.info, other.info) {
+				a, b := o, other
+				if b.role < a.role {
+					a, b = b, a
+				}
+				return fmt.Errorf("%s and %s are the same file (%s)", a.role, b.role, a.info.path)
 			}
 		}
 	}
@@ -1235,23 +1275,20 @@ func checkOutputs(named map[string]string) error {
 }
 
 // checkRunOutputs is the one collision check every command makes before
-// any work: its outputs (--html, --lockfile, and named) must differ from
-// each other and its inputs, and no report or lockfile may land on a skill
-// the lockfile tracks.
+// any work: its outputs (--html, --lockfile and its lock, and named) must
+// differ from each other and its inputs, and no report or lockfile may land
+// on a skill the lockfile tracks.
 func checkRunOutputs(cf commonFlags, lf *upstream.Lockfile, named map[string]string) error {
 	named["--html"], named["--lockfile"] = cf.htmlOut, cf.lockfile
-	if err := checkOutputs(named); err != nil {
-		return err
+	if cf.lockfile != "" {
+		named["--lockfile lock"] = cf.lockfile + ".lock"
 	}
-	if lf == nil {
-		return nil
-	}
-	for _, n := range slices.Sorted(maps.Keys(lf.Skills)) {
-		if err := checkOutputs(map[string]string{"skill " + n: upstream.ExpandPath(lf.Skills[n].Dest), "--html": cf.htmlOut, "--lockfile": cf.lockfile}); err != nil {
-			return err
+	if lf != nil {
+		for n, e := range lf.Skills {
+			named["skill "+n] = upstream.ExpandPath(e.Dest)
 		}
 	}
-	return nil
+	return checkOutputs(named)
 }
 
 // destPath is a destination as a rewrite names it: resolved like a
@@ -1313,7 +1350,9 @@ func emitReports(cf commonFlags, reps []render.Report) error {
 		return writeJSON(reps)
 	}
 	for _, rep := range reps {
-		render.WriteTerminal(os.Stdout, rep, cf.verbose)
+		if err := render.WriteTerminal(os.Stdout, rep, cf.verbose); err != nil {
+			return fmt.Errorf("writing the report: %w", err)
+		}
 	}
 	return nil
 }
