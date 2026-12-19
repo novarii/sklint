@@ -12,7 +12,7 @@
 
 [Install](#install) · [Usage](#usage) · [Actions](#actions) · [Benchmark](#benchmark) · [Backends](#backends)
 
-<a href="assets/demo.mp4"><img src="assets/demo.gif" alt="sklint blocks a hijack attempt in a SKILL.md, strips the begging and ads, and rewrites the self-updating line so you approve updates" width="760"></a>
+<a href="assets/demo.mp4?v=2"><img src="assets/demo.gif?v=2" alt="sklint blocks a hijack attempt in a SKILL.md, strips the begging and ads, and rewrites the self-updating line so you approve updates" width="760"></a>
 
 </div>
 
