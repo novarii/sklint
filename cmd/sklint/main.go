@@ -1078,6 +1078,10 @@ var errEmptied = errors.New("sanitizing removed everything; refusing to write an
 // refuses a result sanitizing emptied, one reduced to frontmatter and
 // structure, and one with no content that would replace a skill with some.
 func checkInstall(input, after, dest string) error {
+	// A rewrite can grow a skill: never install one sklint wouldn't read.
+	if len(after) > upstream.MaxSkillBytes {
+		return fmt.Errorf("sanitized skill is larger than %d bytes; refusing", upstream.MaxSkillBytes)
+	}
 	if strings.TrimSpace(after) == "" && strings.TrimSpace(input) != "" {
 		return errEmptied
 	}
@@ -1458,6 +1462,10 @@ func runPull(args []string) error {
 	if err := checkRunOutputs(cf, lf, map[string]string{"-o": dest}); err != nil {
 		return err
 	}
+	// What LockLockfile will refuse, refused up front: dry runs too.
+	if err := upstream.CheckLockfilePaths(cf.lockfile); err != nil {
+		return err
+	}
 	if err := checkDest(dest); err != nil {
 		return err
 	}
@@ -1600,6 +1608,10 @@ func runUpdate(args []string) error {
 		return err
 	}
 	if err := checkRunOutputs(cf, lf, map[string]string{}); err != nil {
+		return err
+	}
+	// What LockLockfile will refuse, refused up front: dry runs too.
+	if err := upstream.CheckLockfilePaths(cf.lockfile); err != nil {
 		return err
 	}
 	if len(lf.Skills) == 0 {
