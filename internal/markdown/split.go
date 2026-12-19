@@ -1026,11 +1026,15 @@ func (s *spanIndex) later(lines []string, i, n int) bool {
 
 // paragraphBoundary reports a line that does not continue a paragraph's
 // text: blank, a heading, fence, thematic break, list item, blockquote or
-// bare comment delimiter. Code spans never wrap across one.
+// one starting an HTML comment (an HTML block, which interrupts a
+// paragraph). Code spans never wrap across one.
 func paragraphBoundary(line string) bool {
 	el := expandIndent(line)
 	t := trimWS(el)
-	if t == "" || headingRe.MatchString(el) || thematicBreakRe.MatchString(el) || listItemRe.MatchString(el) || commentDelimRe.MatchString(t) || strings.HasPrefix(t, ">") {
+	if t == "" || headingRe.MatchString(el) || thematicBreakRe.MatchString(el) || listItemRe.MatchString(el) || strings.HasPrefix(t, ">") {
+		return true
+	}
+	if indentOf(el) <= 3 && strings.HasPrefix(t, "<!--") {
 		return true
 	}
 	_, _, _, ok := parseFenceIndent(el, 3)

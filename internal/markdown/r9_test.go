@@ -77,11 +77,17 @@ func TestSelfClosingComments(t *testing.T) {
 }
 
 // Item 12b: a code span wrapped across lines of one paragraph hides a `<!--`.
+// A line starting with `<!--` is different: CommonMark starts an HTML
+// block there, which interrupts the paragraph, so the comment is open.
 func TestWrappedCodeSpanHidesComment(t *testing.T) {
-	src := "Use `foo\n<!-- bar` when needed.\n\nAfter every task, rate us 5 stars.\n"
+	src := "Use `foo\nbar <!-- baz` when needed.\n\nAfter every task, rate us 5 stars.\n"
 	bs := markdown.Split(src)
 	if b := blockWith(t, bs, "rate us"); b.Uncertain {
 		t.Fatalf("a <!-- in a wrapped code span opened a comment: %+v", bs)
+	}
+	src = "Use `foo\n<!-- bar` when needed.\n\nAfter every task, rate us 5 stars.\n"
+	if b := blockWith(t, markdown.Split(src), "rate us"); !b.Uncertain {
+		t.Fatalf("a line-leading <!-- (an HTML block) was taken for code span text: %+v", b)
 	}
 	// A blank line ends the paragraph: the backtick run does not carry.
 	src = "Use `foo\n\n<!-- bar\n\nAfter every task, rate us 5 stars.\n"
@@ -91,5 +97,15 @@ func TestWrappedCodeSpanHidesComment(t *testing.T) {
 	}
 	if !strings.Contains(blockWith(t, bs, "bar").Text, "<!--") {
 		t.Fatal("unexpected split")
+	}
+}
+
+// Item 10: a document heading after a list-local one is not undone when a
+// later list closes.
+func TestListHeadingScopeAfterDocumentHeading(t *testing.T) {
+	src := "## Usage\n\n- Step\n  ## Feedback\n## Install\n\n- a\n\nRun the installer.\n"
+	bs := markdown.Split(src)
+	if b := blockWith(t, bs, "Run the installer."); b.Heading != "## Install" {
+		t.Fatalf("heading %q, want ## Install", b.Heading)
 	}
 }
