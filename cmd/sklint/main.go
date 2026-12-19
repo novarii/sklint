@@ -285,6 +285,14 @@ type exitError struct {
 
 func (e exitError) Error() string { return e.msg }
 
+// printOut writes s to stdout, returning a failed write.
+func printOut(s string) error {
+	if _, err := io.WriteString(os.Stdout, s); err != nil {
+		return fmt.Errorf("writing output: %w", err)
+	}
+	return nil
+}
+
 // usageError is a command-line mistake: exit 2, before anything runs.
 func usageError(format string, a ...any) error {
 	return exitError{2, fmt.Sprintf(format, a...)}
@@ -295,29 +303,27 @@ func isHelp(a string) bool { return a == "-h" || a == "-help" || a == "--help" }
 
 func runProviders(args []string) error {
 	if len(args) == 1 && isHelp(args[0]) {
-		fmt.Println("usage: sklint providers   (list the built-in decision-model backends)")
-		return nil
+		return printOut("usage: sklint providers   (list the built-in decision-model backends)\n")
 	}
 	if len(args) > 0 {
 		return usageError("providers takes no arguments or flags (got %q)", args[0])
 	}
-	fmt.Printf("%-14s %-14s %-28s %-20s %s\n", "PROVIDER", "DRIVER", "DEFAULT MODEL", "ENV VAR", "NOTES")
+	var b strings.Builder
+	fmt.Fprintf(&b, "%-14s %-14s %-28s %-20s %s\n", "PROVIDER", "DRIVER", "DEFAULT MODEL", "ENV VAR", "NOTES")
 	for _, p := range judge.BuiltinProviders {
-		fmt.Printf("%-14s %-14s %-28s %-20s %s\n", p.Name, p.Driver, p.DefaultMod, p.EnvKey, p.Description)
+		fmt.Fprintf(&b, "%-14s %-14s %-28s %-20s %s\n", p.Name, p.Driver, p.DefaultMod, p.EnvKey, p.Description)
 	}
-	return nil
+	return printOut(b.String())
 }
 
 func runCache(args []string) error {
 	// Help anywhere (`cache clear --help`) only prints help: nothing is cleared.
 	if slices.ContainsFunc(args, isHelp) {
-		fmt.Println("usage: sklint cache          print the cache directory\n       sklint cache clear    clear sklint's cached judgments")
-		return nil
+		return printOut("usage: sklint cache          print the cache directory\n       sklint cache clear    clear sklint's cached judgments\n")
 	}
 	switch {
 	case len(args) == 0:
-		fmt.Println("cache dir:", cache.DefaultDir())
-		return nil
+		return printOut("cache dir: " + render.Safe(cache.DefaultDir()) + "\n")
 	case args[0] != "clear":
 		return usageError("unknown cache command %q (expected: sklint cache [clear])", args[0])
 	case len(args) > 1:
@@ -326,8 +332,7 @@ func runCache(args []string) error {
 	if err := cache.New("").Clear(); err != nil {
 		return err
 	}
-	fmt.Println("cache cleared:", cache.DefaultDir())
-	return nil
+	return printOut("cache cleared: " + render.Safe(cache.DefaultDir()) + "\n")
 }
 
 // resolveSkillFiles lists the SKILL.md files under the targets. Symlinked
@@ -1422,12 +1427,16 @@ func writeJSON(reps []render.Report) error {
 
 // status prints a progress line: to stdout normally, to stderr with --json so
 // stdout stays one JSON document. Paths and names in it are made printable.
-func status(cf commonFlags, format string, a ...any) {
+// A failed write is returned: output nobody received is not success.
+func status(cf commonFlags, format string, a ...any) error {
 	w := os.Stdout
 	if cf.jsonOut {
 		w = os.Stderr
 	}
-	fmt.Fprintln(w, render.Safe(fmt.Sprintf(format, a...)))
+	if _, err := fmt.Fprintln(w, render.Safe(fmt.Sprintf(format, a...))); err != nil {
+		return fmt.Errorf("writing status: %w", err)
+	}
+	return nil
 }
 
 func runPull(args []string) error {
@@ -1563,11 +1572,9 @@ func runPull(args []string) error {
 		return nil
 	}
 	if written {
-		status(cf, "saved clean skill -> %s (tracked in %s)", dest, cf.lockfile)
-	} else {
-		status(cf, "unchanged skill (skipped write) -> %s (tracked in %s)", dest, cf.lockfile)
+		return status(cf, "saved clean skill -> %s (tracked in %s)", dest, cf.lockfile)
 	}
-	return nil
+	return status(cf, "unchanged skill (skipped write) -> %s (tracked in %s)", dest, cf.lockfile)
 }
 
 // blockError is the error for BLOCK findings: exit 3 under --ci, else 1.
@@ -1637,14 +1644,16 @@ func runUpdate(args []string) error {
 		return err
 	}
 	if len(lf.Skills) == 0 {
-		status(cf, "no upstream skills tracked in %s", cf.lockfile)
+		serr := status(cf, "no upstream skills tracked in %s", cf.lockfile)
 		if err := writeHTML(cf, []render.Report{}); err != nil {
 			return err
 		}
 		if cf.jsonOut {
-			return emitReports(cf, []render.Report{})
+			if err := emitReports(cf, []render.Report{}); err != nil {
+				return err
+			}
 		}
-		return nil
+		return serr
 	}
 
 	j, err := newLazyJudge(cf)
@@ -1713,7 +1722,9 @@ func runUpdate(args []string) error {
 				recordAndPrintFailure(name, err)
 				continue
 			}
-			status(cf, "UNCHANGED %s (304 Not Modified)", name)
+			if err := status(cf, "UNCHANGED %s (304 Not Modified)", name); err != nil {
+				recordFailure(name, err)
+			}
 			continue
 		}
 		content, err := effectiveContent(dest, fetched.Content, keepExistingFM, os.Stderr)
@@ -1771,7 +1782,9 @@ func runUpdate(args []string) error {
 			continue
 		}
 		if !written {
-			status(cf, "UNCHANGED %s (content identical; skipped write)", name)
+			if err := status(cf, "UNCHANGED %s (content identical; skipped write)", name); err != nil {
+				recordFailure(name, err)
+			}
 		}
 	}
 	if err := emitReports(cf, reports); err != nil {

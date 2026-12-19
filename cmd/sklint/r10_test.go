@@ -360,3 +360,64 @@ func TestCacheClearExtraArgsClearNothing(t *testing.T) {
 		}
 	}
 }
+
+// brokenStdout runs fn with os.Stdout a closed file: every write fails.
+func brokenStdout(t *testing.T, fn func()) {
+	t.Helper()
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.Close()
+	w.Close()
+	old := os.Stdout
+	os.Stdout = w
+	defer func() { os.Stdout = old }()
+	fn()
+}
+
+// Item 12: status lines, providers and cache output fail the command when
+// stdout can't be written.
+func TestStatusWriteErrorsFail(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("SKLINT_CACHE_DIR", filepath.Join(dir, "cache"))
+	js := judgeServer(t)
+	defer js.Close()
+	emptyLock := filepath.Join(dir, "empty.json")
+	writeLock(t, emptyLock, map[string][2]string{})
+	// A tracked skill whose upstream answers 304.
+	dest := filepath.Join(dir, "demo", "SKILL.md")
+	body := "---\nname: demo\ndescription: d\n---\nRun `demo`.\n"
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("If-None-Match") == `"v1"` {
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
+		w.Header().Set("ETag", `"v1"`)
+		_, _ = w.Write([]byte(body))
+	}))
+	defer up.Close()
+	lock := filepath.Join(dir, "lock.json")
+	var err error
+	captureStdout(t, func() { err = runPull(append([]string{up.URL + "/SKILL.md", "-o", dest}, judgeFlags(js, lock)...)) })
+	if err != nil {
+		t.Fatal(err)
+	}
+	other := filepath.Join(dir, "other", "SKILL.md")
+	for name, run := range map[string]func() error{
+		"update, empty lockfile": func() error { return runUpdate(judgeFlags(js, emptyLock)) },
+		"update, all 304":        func() error { return runUpdate(judgeFlags(js, lock)) },
+		"pull": func() error {
+			return runPull(append([]string{up.URL + "/SKILL.md", "-o", other}, judgeFlags(js, filepath.Join(dir, "l2.json"))...))
+		},
+		"providers":   func() error { return runProviders(nil) },
+		"cache":       func() error { return runCache(nil) },
+		"cache clear": func() error { return runCache([]string{"clear"}) },
+	} {
+		var err error
+		brokenStdout(t, func() { err = run() })
+		if err == nil {
+			t.Errorf("%s: stdout failure ignored", name)
+		}
+	}
+}
