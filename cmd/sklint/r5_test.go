@@ -351,7 +351,7 @@ func TestRollbackRestoresThroughSymlinkAndOnlyWhenWritten(t *testing.T) {
 	_ = os.Chmod(lockDir, 0o555) // the lockfile can't be saved
 	defer os.Chmod(lockDir, 0o755)
 	_, err := commitSkill(skillCommit{
-		lockPath: lock, name: "demo", dest: link, before: fileDigest(link),
+		lockPath: lock, name: "demo", dest: link, before: digestOf(link),
 		content: "new\n", command: "update", verify: func(*upstream.Lockfile) error { return nil },
 	})
 	if err == nil || !strings.Contains(err.Error(), "restored") {
@@ -365,7 +365,7 @@ func TestRollbackRestoresThroughSymlinkAndOnlyWhenWritten(t *testing.T) {
 	}
 	// Nothing written: nothing restored (and the message says so).
 	_, err = commitSkill(skillCommit{
-		lockPath: lock, name: "demo", dest: link, before: fileDigest(link),
+		lockPath: lock, name: "demo", dest: link, before: digestOf(link),
 		content: "old\n", command: "update", verify: func(*upstream.Lockfile) error { return nil },
 	})
 	if err == nil || !strings.Contains(err.Error(), "unchanged") {
@@ -376,7 +376,7 @@ func TestRollbackRestoresThroughSymlinkAndOnlyWhenWritten(t *testing.T) {
 	_ = os.Chmod(real, 0o200)
 	defer os.Chmod(real, 0o644)
 	_, err = commitSkill(skillCommit{
-		lockPath: lock, name: "demo", dest: link, before: fileDigest(link),
+		lockPath: lock, name: "demo", dest: link, before: digestOf(link),
 		content: "new\n", command: "update", verify: func(*upstream.Lockfile) error { return nil },
 	})
 	if err == nil || !strings.Contains(err.Error(), "restore") || strings.Contains(err.Error(), "--update-frontmatter") {
@@ -525,7 +525,7 @@ func TestCommitRefusesBrokenSymlinkDest(t *testing.T) {
 	link := filepath.Join(dir, "SKILL.md")
 	_ = os.Symlink(filepath.Join(dir, "missing", "SKILL.md"), link)
 	_, err := commitSkill(skillCommit{
-		lockPath: filepath.Join(dir, "lock.json"), name: "demo", dest: link, before: fileDigest(link),
+		lockPath: filepath.Join(dir, "lock.json"), name: "demo", dest: link, before: digestOf(link),
 		content: "new\n", command: "pull", verify: func(*upstream.Lockfile) error { return nil },
 	})
 	if err == nil {

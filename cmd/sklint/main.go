@@ -795,8 +795,13 @@ func writeFileIfChanged(path string, data []byte) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	if existing, err := readSkillFile(path); err == nil && bytes.Equal(existing, data) {
+	existing, err := readSkillFile(path)
+	if err == nil && bytes.Equal(existing, data) {
 		return false, nil
+	}
+	// A destination that exists but can't be read is never replaced unseen.
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return false, fmt.Errorf("can't read %s: %w; refusing to replace it", path, err)
 	}
 	if err := upstream.WriteAtomic(path, data); err != nil {
 		return false, err
@@ -878,7 +883,9 @@ func runLint(args []string, stripMode bool) error {
 		if err := checkDest(outFile); err != nil {
 			return err
 		}
-		outBefore = fileDigest(outFile)
+		if outBefore, err = fileDigest(outFile); err != nil {
+			return err
+		}
 	}
 	toStdout := stripMode && !writeInPlace && outFile == ""
 	if toStdout && !cf.jsonOut && len(files) > 1 {
@@ -1067,7 +1074,18 @@ func checkInstall(input, after, dest string) error {
 	if bodyEmpty(after) && !bodyEmpty(input) {
 		return errors.New("sanitizing left only frontmatter and structure (rules, empty headings, bare markers); refusing to write it")
 	}
-	if cur, err := readSkillFile(dest); err == nil && bodyEmpty(after) && !bodyEmpty(string(cur)) {
+	if dest == "" {
+		return nil
+	}
+	cur, err := readSkillFile(dest)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil // a new installation
+	}
+	if err != nil {
+		// Whatever it holds is unknown: never replace it.
+		return fmt.Errorf("can't read %s: %w; refusing to replace it", dest, err)
+	}
+	if bodyEmpty(after) && !bodyEmpty(string(cur)) {
 		return fmt.Errorf("the result has no content outside its frontmatter; refusing to replace %s", dest)
 	}
 	return nil
@@ -1091,7 +1109,9 @@ func writeSanitized(w sanitizedWrite, rep render.Report) error {
 		if cur, err := readSkillFile(w.input); err != nil || string(cur) != rep.Input {
 			return errors.New("changed while it was being judged; not written")
 		}
-	} else if fileDigest(w.dest) != w.before {
+	} else if d, err := fileDigest(w.dest); err != nil {
+		return err
+	} else if d != w.before {
 		return errors.New("changed while the input was being judged; not written")
 	}
 	written, err := writeFileIfChanged(w.dest, []byte(rep.AfterMD))
@@ -1436,7 +1456,10 @@ func runPull(args []string) error {
 	}
 	// What the destination and its lockfile entry hold before anything is
 	// fetched: the commit refuses if either changes meanwhile.
-	before := fileDigest(dest)
+	before, err := fileDigest(dest)
+	if err != nil {
+		return err
+	}
 	prior, tracked := lf.Skills[name]
 
 	j, err := newLazyJudge(cf)
@@ -1619,7 +1642,12 @@ func runUpdate(args []string) error {
 		}
 		// What the destination holds before anything is fetched: the commit
 		// refuses to overwrite it if it changes after this.
-		before := fileDigest(dest)
+		before, err := fileDigest(dest)
+		if err != nil {
+			reports = append(reports, j.errorReport(name, source, err.Error()))
+			recordAndPrintFailure(name, err)
+			continue
+		}
 		// A 304 only says upstream is unchanged. Re-fetch in full when the local
 		// copy is missing or edited, or the policy or frontmatter choice changed.
 		etag, lastMod := entry.ETag, entry.LastModified
@@ -1635,7 +1663,7 @@ func runUpdate(args []string) error {
 		if fetched.NotModified {
 			// The 304 vouches for the copy read before the request: if the
 			// file changed meanwhile, it is not the clean copy any more.
-			if fileDigest(dest) != before {
+			if now, derr := fileDigest(dest); derr != nil || now != before {
 				err := fmt.Errorf("%s changed while it was being checked; re-run update", dest)
 				reports = append(reports, j.errorReport(name, source, err.Error()))
 				recordAndPrintFailure(name, err)
@@ -1767,7 +1795,9 @@ func commitSkill(c skillCommit) (bool, error) {
 		return false, err
 	}
 	dest := c.dest
-	if fileDigest(dest) != c.before {
+	if d, err := fileDigest(dest); err != nil {
+		return false, fmt.Errorf("can't read %s to be able to restore it if the lockfile can't be saved; not written: %w", dest, err)
+	} else if d != c.before {
 		return false, fmt.Errorf("%s changed while the new version was being judged; re-run %s", dest, c.command)
 	}
 	// Outputs may have appeared since the run checked them (a new symlink,
@@ -1814,17 +1844,18 @@ func bodyEmpty(content string) bool {
 	return !slices.ContainsFunc(markdown.Split(content), circuit.Substantive)
 }
 
-// fileDigest identifies a file's current content: "" when it doesn't exist,
-// "?" when it can't be read.
-func fileDigest(path string) string {
+// fileDigest identifies a file's current content: "" when it doesn't
+// exist. Any other read error is returned: a file that can't be read is
+// never taken for an absent one.
+func fileDigest(path string) (string, error) {
 	b, err := readSkillFile(path)
 	if errors.Is(err, os.ErrNotExist) {
-		return ""
+		return "", nil
 	}
 	if err != nil {
-		return "?"
+		return "", fmt.Errorf("can't read %s (%w); refusing to replace it", path, err)
 	}
-	return upstream.SHA256Hex(string(b))
+	return upstream.SHA256Hex(string(b)), nil
 }
 
 // snapshotFile returns a function that puts path back as it is now
