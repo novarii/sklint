@@ -34,7 +34,7 @@ const QuestionsVersion = "v5"
 
 // SanitizerVersion changes whenever splitting, decisions or rewriting change,
 // so installed skills cleaned by an older build are re-judged on update.
-const SanitizerVersion = "s8"
+const SanitizerVersion = "s9"
 
 // Questions are 5 atomic, independent System-One binary judgments.
 // Zero policy/decision logic is stuffed into criteria — code makes decisions.
@@ -421,7 +421,7 @@ const RewriteMarker = "Update this skill safely through `sklint`"
 var (
 	shellArg    = `(?:'(?:[^']|'\\'')*'|[A-Za-z0-9_@%+=:,./-]+)`
 	pathArg     = `(?:~/)?` + shellArg
-	rewritePull = regexp.MustCompile("^(" + `\s*(?:[-*+]|\d+[.)])\s+` + ")?" + regexp.QuoteMeta(RewriteMarker) + regexp.QuoteMeta(" (never overwrite directly): `sklint pull --preserve-frontmatter ") + "(" + shellArg + ") -o (" + pathArg + "|<skill-dir>/SKILL\\.md)(?: --name (" + shellArg + "))?(?: --lockfile (" + pathArg + "))?`$")
+	rewritePull = regexp.MustCompile("^(" + `\s*(?:[-*+]|\d+[.)])\s+` + ")?" + regexp.QuoteMeta(RewriteMarker) + regexp.QuoteMeta(" (never overwrite directly): `sklint pull --preserve-frontmatter ") + "(" + shellArg + ") -o (" + pathArg + "|<skill-dir>/SKILL\\.md)(?: --name[ =](" + shellArg + "))?(?: --lockfile (" + pathArg + "))?`$")
 )
 
 // shellUnquote undoes shellQuote.
@@ -505,7 +505,13 @@ func buildSelfUpdateRewrite(f Facts, destPath, name, lockfile string) string {
 	}
 	nameArg := ""
 	if name != "" {
-		nameArg = " --name " + shellQuote(name)
+		// A name that looks like a flag is attached with `=`: as a separate
+		// word sklint would read it as a flag missing its value.
+		sep := " "
+		if strings.HasPrefix(name, "-") {
+			sep = "="
+		}
+		nameArg = " --name" + sep + shellQuote(name)
 	}
 	if lockfile != "" {
 		nameArg += " --lockfile " + shellPath(lockfile)

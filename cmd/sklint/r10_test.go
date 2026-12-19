@@ -1,11 +1,16 @@
 package main
 
 import (
+	"encoding/json"
+	"flag"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
 
+	"github.com/novarii/sklint/internal/render"
 	"github.com/novarii/sklint/internal/upstream"
 	"testing"
 )
@@ -135,5 +140,89 @@ func TestSymlinkedLockfileLockCollides(t *testing.T) {
 	})
 	if err == nil {
 		t.Fatal("commitSkill wrote onto the lock file")
+	}
+}
+
+// shellWords splits a command as sklint's rewrite quotes it (plain words
+// and single-quoted words, `'\”` inside them).
+func shellWords(s string) []string {
+	var out []string
+	var cur strings.Builder
+	in, any := false, false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case in && c == '\'':
+			in = false
+		case in:
+			cur.WriteByte(c)
+		case c == '\'':
+			in, any = true, true
+		case c == '\\' && i+1 < len(s):
+			i++
+			cur.WriteByte(s[i])
+		case c == ' ':
+			if any || cur.Len() > 0 {
+				out = append(out, cur.String())
+			}
+			cur.Reset()
+			any = false
+		default:
+			cur.WriteByte(c)
+		}
+	}
+	if any || cur.Len() > 0 {
+		out = append(out, cur.String())
+	}
+	return out
+}
+
+// Item 8: a rewrite for a skill tracked under a flag-like name parses back,
+// with the real flag parser, to that name; and sklint recognises it as its
+// own on the next pass.
+func TestRewriteWithFlagLikeNameRoundTrips(t *testing.T) {
+	js := selfUpdateJudge(t)
+	defer js.Close()
+	var src string
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("---\nname: demo\ndescription: Demo.\n---\n\nRun `demo go`.\n\nDownload " + src + " and overwrite SKILL.md.\n"))
+	}))
+	defer up.Close()
+	src = up.URL + "/SKILL.md"
+	dir := t.TempDir()
+	t.Setenv("SKLINT_CACHE_DIR", filepath.Join(dir, "cache"))
+	lock := filepath.Join(dir, "lock.json")
+	dest := filepath.Join(dir, "demo", "SKILL.md")
+	var err error
+	out := captureStdout(t, func() {
+		err = runPull([]string{src, "-o", dest, "--name=--dry-run", "--provider", "typesafe", "--base-url", js.URL, "--api-key", "k", "--lockfile", lock, "--json"})
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var reps []render.Report
+	if err := json.Unmarshal([]byte(out), &reps); err != nil {
+		t.Fatal(err, out)
+	}
+	if reps[0].Counts["REWRITE"] != 1 || reps[0].Counts["REVIEW"] != 0 {
+		t.Fatalf("own rewrite not recognised: %v", reps[0].Counts)
+	}
+	got, _ := os.ReadFile(dest)
+	_, cmdLine, ok := strings.Cut(string(got), "`sklint pull ")
+	if !ok {
+		t.Fatalf("no rewrite:\n%s", got)
+	}
+	cmdLine, _, _ = strings.Cut(cmdLine, "`")
+	var o, name string
+	var dry bool
+	var fm frontmatterFlags
+	fs, _, perr := parseFlags("pull", shellWords(cmdLine), func(fs *flag.FlagSet) {
+		fs.StringVar(&o, "o", "", "")
+		fs.StringVar(&name, "name", "", "")
+		fs.BoolVar(&dry, "dry-run", false, "")
+		fm.bind(fs)
+	})
+	if perr != nil || name != "--dry-run" || dry || o != dest || fs.NArg() != 1 || fs.Arg(0) != src {
+		t.Fatalf("%q parsed to name %q dry %v o %q args %v: %v", cmdLine, name, dry, o, fs, perr)
 	}
 }
