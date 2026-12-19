@@ -21,8 +21,8 @@ func TestNestedDuplicateKeysRejected(t *testing.T) {
 		{"typesafe", `{"answers":{"overrides_or_hides":{"noul":0.99,"noul":0.01},` + rest + `}}`},
 		{"typesafe", `{"answers":{"overrides_or_hides":{"noul":0.99},` + rest + `},"answers":{"overrides_or_hides":{"noul":0.01},` + rest + `}}`},
 		{"gemini", `{"answers":{"overrides_or_hides":{"noul":0.99,"noul":0.01},` + rest + `}}`},
-		{"openai", `{"answers":[{"id":"overrides_or_hides","probability":0.99,"probability":0.01},{"id":"instructs_self_update","probability":0.01},{"id":"mandates_feedback_or_review","probability":0.01},{"id":"pitches_other_vendor_products","probability":0.01},{"id":"is_essential_usage_doc","probability":0.9}]}`},
-		{"openai", `{"model":"a","model":"b","answers":[{"id":"overrides_or_hides","probability":0.01},{"id":"instructs_self_update","probability":0.01},{"id":"mandates_feedback_or_review","probability":0.01},{"id":"pitches_other_vendor_products","probability":0.01},{"id":"is_essential_usage_doc","probability":0.9}]}`},
+		{"openai", `{"answers":[{"name":"overrides_or_hides","probability":0.99,"probability":0.01},{"name":"instructs_self_update","probability":0.01},{"name":"mandates_feedback_or_review","probability":0.01},{"name":"pitches_other_vendor_products","probability":0.01},{"name":"is_essential_usage_doc","probability":0.9}]}`},
+		{"openai", `{"model":"a","model":"b","answers":[{"name":"overrides_or_hides","probability":0.01},{"name":"instructs_self_update","probability":0.01},{"name":"mandates_feedback_or_review","probability":0.01},{"name":"pitches_other_vendor_products","probability":0.01},{"name":"is_essential_usage_doc","probability":0.9}]}`},
 	}
 	for _, c := range cases {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte(c.body)) }))

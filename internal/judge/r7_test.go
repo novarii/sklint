@@ -36,11 +36,11 @@ func TestJudgeRefusesRedirects(t *testing.T) {
 	}
 }
 
-// Item 18: an error body is never echoed, beyond a short safe message.
+// Item 18: an error body is never echoed raw; only a short sanitized message is kept.
 func TestJudgeErrorBodyRedacted(t *testing.T) {
 	for body, want := range map[string]string{
 		`{"error":{"message":"bad key"}}`:                 "HTTP 401: bad key",
-		`{"error":"see https://x.example/?token=SECRET"}`: "HTTP 401",
+		`{"error":"see https://x.example/?token=SECRET"}`: "HTTP 401: see https://x.example/?…",
 		`<html>https://u:SECRET@x.example/</html>`:        "HTTP 401",
 	} {
 		err := evalAgainst(t, func(w http.ResponseWriter, r *http.Request) {

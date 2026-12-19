@@ -546,7 +546,7 @@ func doJSONWithRetry(ctx context.Context, client *http.Client, url string, heade
 		}
 
 		retryable := resp.StatusCode == 408 || resp.StatusCode == 429 || resp.StatusCode == 529 || (resp.StatusCode >= 500 && resp.StatusCode <= 599)
-		lastErr = fmt.Errorf("HTTP %d%s", resp.StatusCode, errorMessage(respBody))
+		lastErr = &httpStatusError{status: resp.StatusCode, detail: errorMessage(respBody)}
 		if !retryable || attempt == maxRetries {
 			return nil, lastErr
 		}
@@ -557,13 +557,25 @@ func doJSONWithRetry(ctx context.Context, client *http.Client, url string, heade
 	return nil, fmt.Errorf("upstream failed after %d retries: %w", maxRetries, lastErr)
 }
 
+type httpStatusError struct {
+	status int
+	detail string
+}
+
+func (e *httpStatusError) Error() string {
+	return fmt.Sprintf("HTTP %d%s", e.status, e.detail)
+}
+
 // maxResponseBytes caps a judge reply; a larger one is refused, never truncated.
 const maxResponseBytes = 4 << 20
 
-// errorMessage is the safe part of an error reply: only a short message
-// field (`{"error":"..."}` or `{"error":{"message":"..."}}`), on one line,
-// with no URL in it. The rest of the body, which may echo the request or a
-// signed URL, is never shown.
+const maxErrorMessageRunes = 200
+
+// errorMessage is the safe part of an error reply: a short, single-line
+// message (and optional error code) with URLs, query parameters, userinfo,
+// emails, and control characters sanitized, and long messages truncated
+// rather than discarded. The rest of the body, which may echo the request
+// or untrusted model output, is never shown.
 func errorMessage(body []byte) string {
 	var v struct {
 		Error   json.RawMessage `json:"error"`
@@ -573,20 +585,69 @@ func errorMessage(body []byte) string {
 		return ""
 	}
 	msg := v.Message
+	code := ""
 	var s string
 	var o struct {
 		Message string `json:"message"`
+		Code    string `json:"code"`
 	}
 	if json.Unmarshal(v.Error, &s) == nil {
 		msg = s
-	} else if json.Unmarshal(v.Error, &o) == nil && o.Message != "" {
-		msg = o.Message
+	} else if json.Unmarshal(v.Error, &o) == nil {
+		if o.Message != "" {
+			msg = o.Message
+		}
+		code = strings.TrimSpace(o.Code)
 	}
-	msg = strings.Join(strings.Fields(msg), " ")
-	if msg == "" || len(msg) > 200 || strings.Contains(msg, "://") || strings.ContainsAny(msg, "?@") {
+	msg = sanitizeErrorText(msg)
+	if code != "" {
+		code = sanitizeErrorText(code)
+		if msg == "" {
+			msg = code
+		} else if !strings.Contains(strings.ToLower(msg), strings.ToLower(code)) && len(code) <= 48 && !strings.ContainsAny(code, " \t") {
+			msg = code + ": " + msg
+		}
+	}
+	if msg == "" {
 		return ""
 	}
+	if rs := []rune(msg); len(rs) > maxErrorMessageRunes {
+		msg = strings.TrimSpace(string(rs[:maxErrorMessageRunes])) + "..."
+	}
 	return ": " + msg
+}
+
+func sanitizeErrorText(s string) string {
+	s = strings.Map(func(r rune) rune {
+		if r == '\t' || r == '\n' || r == '\r' {
+			return ' '
+		}
+		if r < 0x20 || r == 0x7F || (r >= 0x80 && r <= 0x9F) {
+			return -1
+		}
+		return r
+	}, s)
+	fields := strings.Fields(s)
+	if len(fields) == 0 {
+		return ""
+	}
+	for i, tok := range fields {
+		fields[i] = sanitizeErrorToken(tok)
+	}
+	return strings.Join(fields, " ")
+}
+
+func sanitizeErrorToken(tok string) string {
+	if strings.Contains(tok, "://") {
+		return redact.URL(tok)
+	}
+	if strings.Contains(tok, "@") {
+		return "[redacted]"
+	}
+	if idx := strings.IndexByte(tok, '?'); idx >= 0 && idx < len(tok)-1 {
+		return tok[:idx] + "?…"
+	}
+	return tok
 }
 
 func backoffDuration(attempt int, retryAfter string) time.Duration {

@@ -75,7 +75,26 @@ func New(dir string) *Store {
 	return &Store{dir: dir, mem: make(map[string]Entry, 256)}
 }
 
-var sanitize = strings.NewReplacer("/", "_", "\\", "_", ":", "_", " ", "_").Replace
+var sanitizeReplacer = strings.NewReplacer("/", "_", "\\", "_", ":", "_", " ", "_")
+
+// sanitize maps a provider or model name into a single safe path segment that
+// can never traverse directories (never empty, ".", "..", or all dots).
+func sanitize(s string) string {
+	s = sanitizeReplacer.Replace(strings.TrimSpace(s))
+	s = strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f {
+			return '_'
+		}
+		return r
+	}, s)
+	if s == "" {
+		return "_"
+	}
+	if strings.Trim(s, ".") == "" {
+		return "_" + s
+	}
+	return s
+}
 
 func Key(provider, model string, b markdown.Block) string {
 	h := sha256.New()

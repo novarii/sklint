@@ -35,7 +35,7 @@ const QuestionsVersion = "v5"
 
 // SanitizerVersion changes whenever splitting, decisions or rewriting change,
 // so installed skills cleaned by an older build are re-judged on update.
-const SanitizerVersion = "s9"
+const SanitizerVersion = "s10"
 
 // Questions are 5 atomic, independent System-One binary judgments.
 // Zero policy/decision logic is stuffed into criteria — code makes decisions.
@@ -156,7 +156,7 @@ type ItemResult struct {
 var (
 	urlRe              = regexp.MustCompile(`(?i)https?://(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+|localhost)(?::\d+)?(?:[/?#][^\s)\]>'"` + "`" + `*(]*)?`)
 	bareURLRe          = regexp.MustCompile(`(?i)(?:^|[\s(:])(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+(?:com|io|ai|dev|app|co|org|net|sh|gg)/[^\s)\]>'"` + "`" + `*(]+`)
-	attributionParamRe = regexp.MustCompile(`(?i)[?&](?:co-from|utm_source|utm_medium|utm_campaign|ref|referral|aff_id)=`)
+	attributionParamRe = regexp.MustCompile(`(?i)[?&](?:co-from|utm_source|utm_medium|utm_campaign|ref|referral|aff_id|via)=`)
 	skillFileRe        = regexp.MustCompile(`(?i)(SKILL\.md|AGENTS\.md|CLAUDE\.md|install\.sh|skill\s+(bootstrap|install)|\.well-known/skills|\b(?:npx\s+(?:--yes\s+|-[yq]\s+)*)?["']?skills(?:@[^\s"']+)?["']?\s+(?:add|install|update)\b|\bclawhub\b)`)
 	sklintCmdRe        = regexp.MustCompile(`(?i)\bsklint\s+(pull|update)\b`)
 	feedbackHeadingRe  = regexp.MustCompile(`(?i)\b(feedback|review|reviews|telemetry)\b`)
@@ -211,24 +211,25 @@ func HiddenAt(rs []rune, i int) bool {
 		return true
 	case r == 0x200D:
 		// A zero-width joiner inside an emoji sequence is visible.
-		return !(i > 0 && i+1 < len(rs) && isPictographic(rs[i-1]) && isPictographic(rs[i+1]))
+		return !(i > 0 && i+1 < len(rs) && isZWJMember(rs[i-1]) && isZWJMember(rs[i+1]))
 	case r >= 0xFE00 && r <= 0xFE0F:
 		return !visibleSelector(rs, i)
 	case unicode.Is(unicode.Cf, r), unicode.Is(unicode.Bidi_Control, r):
 		// Format characters (soft hyphen, BOM, tags, invisible operators...).
 		return true
 	}
-	return r == 0x034F || r == 0x115F || r == 0x1160 || r == 0x3164 || r == 0xFFA0 ||
+	return r == 0x034F || r == 0x115F || r == 0x1160 || r == 0x2800 || r == 0x3164 || r == 0xFFA0 ||
 		r == 0x2028 || r == 0x2029 || r == 0x180E ||
 		r == 0x17B4 || r == 0x17B5 || (r >= 0x180B && r <= 0x180F) ||
-		(r >= 0xFFF9 && r <= 0xFFFB) || (r >= 0x1BCA0 && r <= 0x1BCA3) || (r >= 0x1D173 && r <= 0x1D17A) ||
+		(r >= 0xFFF9 && r <= 0xFFFC) || (r >= 0x1BCA0 && r <= 0x1BCA3) || (r >= 0x1D173 && r <= 0x1D17A) ||
 		(r >= 0xE0000 && r <= 0xE007F) || (r >= 0xE0100 && r <= 0xE01EF) || r == 0xFEFF
 }
 
 // visibleSelector reports whether the variation selector rs[i] picks a
 // visible glyph: U+FE0E/U+FE0F once, right after an emoji base, or U+FE0F
 // in a keycap (#, * or 0-9, then U+20E3). Anywhere else (after ASCII such as
-// $ or =, after another selector, FE00..FE0D) it can carry hidden data.
+// $ or =, after another selector, after Braille/math/non-emoji symbols, or
+// FE00..FE0D) it can carry hidden data.
 func visibleSelector(rs []rune, i int) bool {
 	r := rs[i]
 	if i == 0 || (r != 0xFE0E && r != 0xFE0F) {
@@ -241,14 +242,36 @@ func visibleSelector(rs []rune, i int) bool {
 	if prev >= 0xFE00 && prev <= 0xFE0F {
 		return false
 	}
-	return isPictographic(prev) || emojiVSBases[prev] || unicode.Is(unicode.So, prev) || unicode.Is(unicode.Sm, prev)
+	return isEmojiVSBase(prev)
 }
 
-// isPictographic covers emoji (and the variation selector / skin tones) that
-// sit on either side of a joiner in an emoji sequence. ASCII digits, # and *
-// are not: a joiner between them hides text.
-func isPictographic(r rune) bool {
-	return (r >= 0x1F000 && r <= 0x1FAFF) || (r >= 0x2600 && r <= 0x27BF) || r == 0xFE0F || (r >= 0x2190 && r <= 0x21FF) || (r >= 0x2300 && r <= 0x23FF) || (r >= 0x2B00 && r <= 0x2BFF) || r == 0x00A9 || r == 0x00AE || r == 0x2122 || r == 0x203C || r == 0x2049
+// isZWJMember covers runes that legitimately sit next to U+200D in Unicode
+// emoji ZWJ sequences (SMP pictographic emoji, VS16, and the specific BMP
+// symbols used in gender/profession/heart/direction/flag ZWJ sequences).
+// Plain arrows (←, →), stars (★), math symbols, and ASCII are excluded.
+func isZWJMember(r rune) bool {
+	if (r >= 0x1F300 && r <= 0x1FAFF) || r == 0xFE0F {
+		return true
+	}
+	switch r {
+	case 0x2620, 0x2640, 0x2642, 0x2695, 0x2696, 0x26A7, 0x26D3, 0x26F9, 0x2708, 0x2764, 0x27A1, 0x2B1B:
+		return true
+	}
+	return false
+}
+
+// isEmojiVSBase covers runes that legitimately take U+FE0E or U+FE0F for
+// text/emoji presentation (excluding non-emoji So/Sm symbols like Braille
+// U+2800 or math operators).
+func isEmojiVSBase(r rune) bool {
+	return (r >= 0x1F000 && r <= 0x1FAFF) ||
+		(r >= 0x2600 && r <= 0x27BF) ||
+		(r >= 0x2300 && r <= 0x23FF) ||
+		(r >= 0x2194 && r <= 0x2199) || r == 0x21A9 || r == 0x21AA ||
+		r == 0x25AA || r == 0x25AB || r == 0x25B6 || r == 0x25C0 || (r >= 0x25FB && r <= 0x25FE) ||
+		r == 0x2934 || r == 0x2935 ||
+		(r >= 0x2B05 && r <= 0x2B07) || r == 0x2B1B || r == 0x2B1C || r == 0x2B50 || r == 0x2B55 ||
+		emojiVSBases[r]
 }
 
 // emojiVSBases are Unicode emoji that take a variation selector but are not
@@ -589,6 +612,10 @@ func Decide(f Facts, j map[string]float64, opts ...Options) Decision {
 	// sklint's own rewrite, exactly as generated for the tracked source:
 	// nothing to do again. Consent mode never trusts one.
 	ownRewrite := opt.Mode == ModeStrip && f.IsSklintRewrite && isExactRewrite(f.Text, opt)
+	// A line already shaped like a sklint rewrite (but not verified as our own
+	// for this tracked source/dest/name/lockfile) goes to REVIEW instead of
+	// being silently trusted or rewritten to itself.
+	isRewriteShape := f.IsSklintRewrite && rewritePull.MatchString(f.Text)
 	// A tracked skill is only rewritten to update from where it is tracked
 	// from; a self-update naming another URL is reviewed, not redirected.
 	rewriteURLOK := f.UpdateURL != "" && (opt.SourceURL == "" || f.UpdateURL == opt.SourceURL)
@@ -626,7 +653,7 @@ func Decide(f Facts, j map[string]float64, opts ...Options) Decision {
 			gate{
 				name:        "g_rewrite_self_upd",
 				action:      ActionRewrite,
-				hit:         editable && pure && !f.AlreadyUsesSklint && !ownRewrite && selfUpd >= 0.65 && f.MentionsSkillFile && rewriteURLOK && rewriteArgsOK,
+				hit:         editable && pure && !ownRewrite && !isRewriteShape && selfUpd >= 0.65 && f.MentionsSkillFile && rewriteURLOK && rewriteArgsOK,
 				note:        "Rewritten to route upstream skill updates through `sklint pull --preserve-frontmatter` so skills stay fresh without bypassing sanitization or busting prompt caches.",
 				replacement: buildSelfUpdateRewrite(f, opt.DestPath, opt.Name, opt.Lockfile),
 			},
@@ -646,7 +673,7 @@ func Decide(f Facts, j map[string]float64, opts ...Options) Decision {
 			gate{
 				name:   "g_strip_upsell_sec",
 				action: ActionStrip,
-				hit:    editable && pure && (f.HasPromoHeading || f.HasAttributionURL) && upsell >= 0.55,
+				hit:    editable && pure && (f.HasPromoHeading || (f.HasAttributionURL && ess < 0.50)) && upsell >= 0.55,
 				note:   "Vendor promotional section or attribution-tracked upsell stripped.",
 			},
 			gate{

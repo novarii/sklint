@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strings"
 
 	"github.com/novarii/sklint/internal/circuit"
 	"github.com/novarii/sklint/internal/markdown"
@@ -20,10 +21,9 @@ type openaiDecisionReq struct {
 }
 
 type openaiPredicate struct {
-	ID           string            `json:"id"`
-	Type         string            `json:"type"`
-	Instructions string            `json:"instructions"`
-	Criteria     map[string]string `json:"criteria"`
+	Name         string `json:"name"`
+	Type         string `json:"type"`
+	Instructions string `json:"instructions"`
 }
 
 type openaiDecisionResp struct {
@@ -32,19 +32,35 @@ type openaiDecisionResp struct {
 }
 
 type openaiDecisionEntry struct {
-	ID          string   `json:"id"`
+	Name        string   `json:"name"`
 	Type        string   `json:"type"`
 	Probability *float64 `json:"probability"`
+}
+
+// formatPredicateInstructions folds true/false criteria into instructions so
+// OpenAI-compatible Decisions endpoints that do not accept a separate criteria
+// object still evaluate the exact same rubric.
+func formatPredicateInstructions(q circuit.Question) string {
+	var parts []string
+	if s := strings.TrimSpace(q.Instructions); s != "" {
+		parts = append(parts, s)
+	}
+	if s := strings.TrimSpace(q.TrueDescription); s != "" {
+		parts = append(parts, "True if: "+s)
+	}
+	if s := strings.TrimSpace(q.FalseDescription); s != "" {
+		parts = append(parts, "False if: "+s)
+	}
+	return strings.Join(parts, "\n")
 }
 
 func (j *OpenAIDecisionsJudge) Evaluate(ctx context.Context, b markdown.Block, qs []circuit.Question) (Result, error) {
 	preds := make([]openaiPredicate, 0, len(qs))
 	for _, q := range qs {
 		preds = append(preds, openaiPredicate{
-			ID:           q.ID,
+			Name:         q.ID,
 			Type:         "predicate",
-			Instructions: q.Instructions,
-			Criteria:     map[string]string{"true": q.TrueDescription, "false": q.FalseDescription},
+			Instructions: formatPredicateInstructions(q),
 		})
 	}
 	stateJSON, _ := json.Marshal(buildStateMap(b))
@@ -56,10 +72,10 @@ func (j *OpenAIDecisionsJudge) Evaluate(ctx context.Context, b markdown.Block, q
 	}
 	got := make(map[string]*float64, len(resp.Answers))
 	for _, a := range resp.Answers {
-		if _, dup := got[a.ID]; dup {
-			return Result{}, fmt.Errorf("%s response answers %q twice", j.provider, a.ID)
+		if _, dup := got[a.Name]; dup {
+			return Result{}, fmt.Errorf("%s response answers %q twice", j.provider, a.Name)
 		}
-		got[a.ID] = a.Probability
+		got[a.Name] = a.Probability
 	}
 	return j.result(qs, got, resp.Model)
 }

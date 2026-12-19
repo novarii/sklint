@@ -3,7 +3,9 @@ package judge
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"net/http"
 	"strings"
 
 	"github.com/novarii/sklint/internal/circuit"
@@ -14,6 +16,36 @@ import (
 // OpenAICompatJudge is the universal fallback for fast strict-JSON chat-completions endpoints
 // (Groq, Cerebras, Ollama, vLLM, OpenRouter LLMs) when no native decision-model key is configured.
 type OpenAICompatJudge struct{ driver }
+
+// isReasoningCompatModel reports chat-completions models that emit internal
+// reasoning tokens unless constrained with reasoning_effort.
+func isReasoningCompatModel(model string) bool {
+	m := strings.ToLower(strings.TrimSpace(model))
+	for _, pat := range []string{"gpt-oss", "qwen3", "qwq", "deepseek-r1"} {
+		if strings.Contains(m, pat) {
+			return true
+		}
+	}
+	base := m
+	if i := strings.LastIndexByte(base, '/'); i >= 0 {
+		base = base[i+1:]
+	}
+	for _, pfx := range []string{"o1", "o3", "o4"} {
+		if base == pfx || strings.HasPrefix(base, pfx+"-") {
+			return true
+		}
+	}
+	return false
+}
+
+type compatChatResp struct {
+	Model   string `json:"model"`
+	Choices []struct {
+		Message struct {
+			Content string `json:"content"`
+		} `json:"message"`
+	} `json:"choices"`
+}
 
 func (j *OpenAICompatJudge) Evaluate(ctx context.Context, b markdown.Block, qs []circuit.Question) (Result, error) {
 	props := make(map[string]any, len(qs))
@@ -64,15 +96,41 @@ func (j *OpenAICompatJudge) Evaluate(ctx context.Context, b markdown.Block, qs [
 			},
 		},
 	}
-	var resp struct {
-		Model   string `json:"model"`
-		Choices []struct {
-			Message struct {
-				Content string `json:"content"`
-			} `json:"message"`
-		} `json:"choices"`
+
+	reasoning := isReasoningCompatModel(j.model)
+	usesCompletionCap := j.provider == "groq" || j.provider == "cerebras"
+	if usesCompletionCap {
+		if reasoning {
+			body["max_completion_tokens"] = 512
+			body["reasoning_effort"] = "low"
+		} else {
+			body["max_completion_tokens"] = 256
+		}
+	} else {
+		if reasoning {
+			body["max_tokens"] = 512
+		} else {
+			body["max_tokens"] = 256
+		}
 	}
-	if err := j.post(ctx, j.provider+" chat-compat evaluate failed", j.provider+" invalid response JSON", j.bearer(), body, &resp); err != nil {
+
+	var resp compatChatResp
+	err := j.post(ctx, j.provider+" chat-compat evaluate failed", j.provider+" invalid response JSON", j.bearer(), body, &resp)
+	if err != nil {
+		var se *httpStatusError
+		if errors.As(err, &se) && se.status == http.StatusBadRequest && usesCompletionCap {
+			// Fallback for models or compatible endpoints that reject
+			// reasoning_effort or max_completion_tokens: retry once with max_tokens.
+			delete(body, "reasoning_effort")
+			if capTok, ok := body["max_completion_tokens"]; ok {
+				delete(body, "max_completion_tokens")
+				body["max_tokens"] = capTok
+			}
+			resp = compatChatResp{}
+			err = j.post(ctx, j.provider+" chat-compat evaluate failed", j.provider+" invalid response JSON", j.bearer(), body, &resp)
+		}
+	}
+	if err != nil {
 		return Result{}, err
 	}
 	if len(resp.Choices) == 0 {

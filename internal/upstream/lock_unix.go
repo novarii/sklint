@@ -3,6 +3,7 @@
 package upstream
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"syscall"
@@ -10,9 +11,21 @@ import (
 )
 
 func lockFile(lock string, wait time.Duration) (func(), error) {
-	f, err := os.OpenFile(lock, os.O_CREATE|os.O_RDWR, 0o644)
+	f, err := os.OpenFile(lock, os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0o644)
 	if err != nil {
+		if errors.Is(err, syscall.ELOOP) {
+			return nil, fmt.Errorf("%s is a symlink; refusing", lock)
+		}
 		return nil, err
+	}
+	fi, err := f.Stat()
+	if err != nil {
+		f.Close()
+		return nil, err
+	}
+	if !fi.Mode().IsRegular() {
+		f.Close()
+		return nil, fmt.Errorf("%s is not a regular file; refusing", lock)
 	}
 	deadline := time.Now().Add(wait)
 	for {

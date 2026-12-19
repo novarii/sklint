@@ -486,9 +486,20 @@ func unicodeFence(line string) bool {
 }
 
 var (
-	headingRe  = regexp.MustCompile(`^ {0,3}#{1,6}(?:[ \t]|$)`)
-	listItemRe = regexp.MustCompile(`^ {0,3}(?:[-*+]|\d{1,9}[.)])[ \t]`)
+	headingRe         = regexp.MustCompile(`^ {0,3}#{1,6}(?:[ \t]|$)`)
+	setextUnderlineRe = regexp.MustCompile(`^ {0,3}(?:=+|-+)[ \t]*$`)
+	listItemRe        = regexp.MustCompile(`^ {0,3}(?:[-*+]|\d{1,9}[.)])[ \t]`)
 )
+
+func setextTitle(buf []string) string {
+	parts := make([]string, 0, len(buf))
+	for _, l := range buf {
+		if t := trimWS(l); t != "" {
+			parts = append(parts, t)
+		}
+	}
+	return truncateRunes(strings.Join(parts, " "), maxContextRunes)
+}
 
 // MaxBlocks caps the blocks Split returns. A longer document comes back with
 // MaxBlocks+1 blocks (the rest unsplit), which callers must refuse: nothing
@@ -560,7 +571,7 @@ func Split(content string) []Block {
 	// innermost one open at the current line's start (0: none), bufOwner
 	// the buffered block's.
 	var listLines []int
-	owner, bufOwner := 0, 0
+	owner, bufOwner, bufDepth := 0, 0, 0
 	openLists := func(cols []int) {
 		for _, c := range cols {
 			lists = append(lists, c)
@@ -816,6 +827,30 @@ func Split(content string) []Block {
 		}
 		prevBlank = false
 
+		// A setext heading underline (`===` or `---`) immediately following
+		// non-empty paragraph text (not a list item, blockquote, HTML comment,
+		// or leading thematic break) turns the buffered lines into a heading
+		// and updates heading context.
+		if len(buf) > 0 && !inListItem && bufDepth == 0 && !wasInComment && setextUnderlineRe.MatchString(el[base:]) && !thematicBreakRe.MatchString(expandIndent(buf[0])) {
+			if base == 0 {
+				lists, listLines = lists[:0], listLines[:0]
+				listHeadings = listHeadings[:0]
+			}
+			if n := len(listHeadings); base > 0 && (n == 0 || listHeadings[n-1].depth < len(lists)) {
+				listHeadings = append(listHeadings, scopedHeading{len(lists), heading})
+			}
+			restoreHeading = false
+			heading = setextTitle(buf)
+			buf = append(buf, line)
+			txt := strings.TrimRight(strings.Join(buf, "\n"), " \t\n")
+			add(bufStart, i+1, heading, KindHeading, false, unsure || lineUnsure || base > 0, txt, bufOwner)
+			buf = buf[:0]
+			isCode, unsure, inListItem = false, false, false
+			i++
+			prevBlank = true
+			continue
+		}
+
 		// A thematic break (`- - -` too) ends the list items its
 		// indentation ends (already popped above), and no others.
 		breakLine := thematicBreakRe.MatchString(el[base:])
@@ -877,9 +912,9 @@ func Split(content string) []Block {
 			// continuation of it: a block of its own, owned by the item.
 			item := bufStart
 			flush(i)
-			bufStart, bufOwner = i+1, item
+			bufStart, bufOwner, bufDepth = i+1, item, depth
 		} else if len(buf) == 0 {
-			bufStart, bufOwner = i+1, owner
+			bufStart, bufOwner, bufDepth = i+1, owner, depth
 		}
 		buf = append(buf, line)
 		unsure = unsure || lineUnsure
@@ -1341,12 +1376,26 @@ func Reconstruct(content string, removedRanges [][2]int) string {
 	return ApplyEdits(content, edits)
 }
 
-// HeadingLevel returns 1..6 for markdown headings, or 0 otherwise.
+// HeadingLevel returns 1..6 for markdown headings (ATX `#` or Setext `=`/`-`), or 0 otherwise.
 func HeadingLevel(line string) int {
 	s := strings.TrimLeft(line, " \t")
 	lvl := 0
 	for lvl < len(s) && s[lvl] == '#' {
 		lvl++
 	}
-	return lvl
+	if lvl > 0 && lvl <= 6 {
+		return lvl
+	}
+	if i := strings.LastIndexByte(line, '\n'); i >= 0 {
+		under := trimWS(line[i+1:])
+		if under != "" {
+			if strings.Trim(under, "=") == "" {
+				return 1
+			}
+			if strings.Trim(under, "-") == "" {
+				return 2
+			}
+		}
+	}
+	return 0
 }

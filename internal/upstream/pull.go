@@ -409,8 +409,28 @@ func LockFilePath(path string) string {
 	return path + ".lock"
 }
 
+// regularNoSymlinkOrMissing refuses an existing path that is a symlink or not
+// a regular file, without following symlinks.
+func regularNoSymlinkOrMissing(path string) error {
+	fi, err := os.Lstat(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	if fi.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("%s is a symlink; refusing", path)
+	}
+	if !fi.Mode().IsRegular() {
+		return fmt.Errorf("%s is not a regular file; refusing", path)
+	}
+	return nil
+}
+
 // CheckLockfilePaths is LockLockfile's side-effect-free preflight: the
-// lockfile and its lock must each be a regular file or missing.
+// lockfile must be a regular file or missing (following a dotfiles symlink),
+// and its .lock companion must be a regular file or missing and never a symlink.
 func CheckLockfilePaths(path string) error {
 	real, err := RealPath(path)
 	if err != nil {
@@ -419,7 +439,7 @@ func CheckLockfilePaths(path string) error {
 	if err := regularOrMissing(real); err != nil {
 		return err
 	}
-	return regularOrMissing(LockFilePath(path))
+	return regularNoSymlinkOrMissing(LockFilePath(path))
 }
 
 // ExpandPath expands a leading ~ or ~/ to the home directory. The rest is

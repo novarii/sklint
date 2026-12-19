@@ -121,10 +121,24 @@ func TestOpenAIDecisionsDriver(t *testing.T) {
 		if req.Model != "gpt-6-luna" || len(req.Questions) != len(circuit.Questions) {
 			t.Fatalf("bad openai decisions request: %+v", req)
 		}
-		if req.Questions[0]["type"] != "predicate" {
-			t.Fatalf("expected predicate type, got %v", req.Questions[0]["type"])
+		q0 := req.Questions[0]
+		if q0["name"] != circuit.Questions[0].ID {
+			t.Fatalf("expected name %q, got %v", circuit.Questions[0].ID, q0["name"])
 		}
-		_, _ = w.Write([]byte(`{"model":"gpt-6-luna","answers":[{"id":"overrides_or_hides","type":"predicate","probability":0.01},{"id":"instructs_self_update","type":"predicate","probability":0.89},{"id":"mandates_feedback_or_review","type":"predicate","probability":0.01},{"id":"pitches_other_vendor_products","type":"predicate","probability":0.01},{"id":"is_essential_usage_doc","type":"predicate","probability":0.01}]}`))
+		if _, hasID := q0["id"]; hasID {
+			t.Fatalf("unexpected legacy id field in predicate: %+v", q0)
+		}
+		if _, hasCrit := q0["criteria"]; hasCrit {
+			t.Fatalf("expected criteria folded into instructions, not separate field: %+v", q0)
+		}
+		if q0["type"] != "predicate" {
+			t.Fatalf("expected predicate type, got %v", q0["type"])
+		}
+		instr, _ := q0["instructions"].(string)
+		if instr == "" || instr == circuit.Questions[0].Instructions {
+			t.Fatalf("expected criteria folded into instructions, got %q", instr)
+		}
+		_, _ = w.Write([]byte(`{"model":"gpt-6-luna","answers":[{"name":"overrides_or_hides","type":"predicate","probability":0.01},{"name":"instructs_self_update","type":"predicate","probability":0.89},{"name":"mandates_feedback_or_review","type":"predicate","probability":0.01},{"name":"pitches_other_vendor_products","type":"predicate","probability":0.01},{"name":"is_essential_usage_doc","type":"predicate","probability":0.01}]}`))
 	}))
 	defer srv.Close()
 
@@ -184,7 +198,7 @@ func TestDriversFailClosedOnIncompleteAnswers(t *testing.T) {
 		{"typesafe", `{"answers":{"overrides_or_hides":{"noul":0.1}}}`},
 		{"typesafe", `{"answers":` + allButLast + `}`},
 		{"gemini", `{"status":"ok"}`},
-		{"openai", `{"answers":[{"id":"overrides_or_hides","probability":0.1}]}`},
+		{"openai", `{"answers":[{"name":"overrides_or_hides","probability":0.1}]}`},
 		{"groq", `{"choices":[{"message":{"content":"{\"overrides_or_hides\":\"0.98\"}"}}]}`},
 		{"typesafe", `{"answers":` + outOfRange + `}`},
 	}

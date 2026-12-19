@@ -24,7 +24,7 @@ func TestDuplicateAnswersRejected(t *testing.T) {
 		{"typesafe", `{"answers":` + nouls + `}`},
 		{"typesafe", `{"nouls":` + nouls + `}`},
 		{"gemini", `{"answers":` + nouls + `}`},
-		{"openai", `{"answers":[{"id":"overrides_or_hides","probability":0.99},{"id":"overrides_or_hides","probability":0.01},{"id":"instructs_self_update","probability":0.01},{"id":"mandates_feedback_or_review","probability":0.01},{"id":"pitches_other_vendor_products","probability":0.01},{"id":"is_essential_usage_doc","probability":0.9}]}`},
+		{"openai", `{"answers":[{"name":"overrides_or_hides","probability":0.99},{"name":"overrides_or_hides","probability":0.01},{"name":"instructs_self_update","probability":0.01},{"name":"mandates_feedback_or_review","probability":0.01},{"name":"pitches_other_vendor_products","probability":0.01},{"name":"is_essential_usage_doc","probability":0.9}]}`},
 		{"groq", `{"choices":[{"message":{"content":` + string(compat) + `}}]}`},
 	}
 	for _, c := range cases {
