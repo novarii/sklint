@@ -1223,8 +1223,23 @@ type LineEdit struct {
 // tidied where a removal left two blank runs touching (or a blank run at the
 // very start or end of the document).
 func ApplyEdits(content string, edits []LineEdit) string {
+	out, _ := ApplyEditsMap(content, edits)
+	return out
+}
+
+// ApplyEditsMap is ApplyEdits, also returning for each line of the result
+// the 1-indexed line of content it is (0: a replacement line).
+func ApplyEditsMap(content string, edits []LineEdit) (string, []int) {
 	if len(edits) == 0 {
-		return content
+		n := len(strings.Split(strings.TrimSuffix(content, "\n"), "\n"))
+		if content == "" {
+			n = 0
+		}
+		ident := make([]int, n)
+		for k := range ident {
+			ident[k] = k + 1
+		}
+		return content, ident
 	}
 	trailingNL := strings.HasSuffix(content, "\n")
 	lines := strings.Split(strings.TrimSuffix(content, "\n"), "\n")
@@ -1237,6 +1252,7 @@ func ApplyEdits(content string, edits []LineEdit) string {
 		line string
 		seam bool // a removal happened just before this line
 		eof  bool // the document's own last line (no line ending)
+		orig int  // the line of content it is (0: a replacement line)
 	}
 	kept := make([]out, 0, len(lines))
 	seam := false
@@ -1264,7 +1280,7 @@ func ApplyEdits(content string, edits []LineEdit) string {
 			}
 			continue
 		}
-		kept = append(kept, out{line: lines[ln-1], seam: seam, eof: ln == len(lines) && !trailingNL})
+		kept = append(kept, out{line: lines[ln-1], seam: seam, eof: ln == len(lines) && !trailingNL, orig: ln})
 		seam = false
 	}
 	endSeam := seam
@@ -1276,6 +1292,7 @@ func ApplyEdits(content string, edits []LineEdit) string {
 		}
 	}
 	var res []string
+	var origins []int
 	lastEOF := false // res ends with the document's own unterminated last line
 	for i, k := range kept {
 		if blank(k.line) {
@@ -1292,6 +1309,7 @@ func ApplyEdits(content string, edits []LineEdit) string {
 			}
 		}
 		res = append(res, k.line)
+		origins = append(origins, k.orig)
 		lastEOF = k.eof
 	}
 	if !trailingNL && !endSeam && !lastEOF {
@@ -1303,14 +1321,15 @@ func ApplyEdits(content string, edits []LineEdit) string {
 		}
 		endSeam = true
 	}
+	origins = origins[:len(res)]
 	if len(res) == 0 {
-		return ""
+		return "", nil
 	}
 	joined := strings.Join(res, "\n")
 	if trailingNL || endSeam {
 		joined += "\n"
 	}
-	return joined
+	return joined, origins
 }
 
 // Reconstruct removes the exact 1-indexed line ranges marked for removal.

@@ -610,11 +610,22 @@ func analyzeContent(ctx context.Context, label, source string, opts circuit.Opti
 		return render.Report{}, fmt.Errorf("not valid UTF-8; refusing to judge bytes the model would not see")
 	}
 	input := content
-	rep, err := analyzeOnce(ctx, label, source, opts, content, j, store, sem, noCache)
+	rep, lineMap, err := analyzeOnce(ctx, label, source, opts, content, j, store, sem, noCache)
 	if err != nil {
 		return render.Report{}, err
 	}
 	rep.Input = input
+	// The report shows each part of the input once, with its final
+	// decision: at[l] is the item (index+1) showing input line l; origin
+	// maps the current pass's lines to input lines (0: a replacement line).
+	at := make([]int, countLines(input)+2)
+	for k, it := range rep.Items {
+		for l := it.Block.StartLine; l <= it.Block.EndLine && l < len(at); l++ {
+			at[l] = k + 1
+		}
+	}
+	superseded := map[int]bool{}
+	origin := lineMap
 	hadFM := markdown.HasFrontmatter(strings.ReplaceAll(content, "\r\n", "\n"))
 	for pass := 0; rep.Counts["BLOCK"] == 0 && rep.AfterMD != content; pass++ {
 		if pass == 3 {
@@ -623,7 +634,7 @@ func analyzeContent(ctx context.Context, label, source string, opts circuit.Opti
 		if markdown.HasFrontmatter(strings.ReplaceAll(rep.AfterMD, "\r\n", "\n")) != hadFM {
 			return render.Report{}, fmt.Errorf("sanitizing would add or remove frontmatter; refusing")
 		}
-		next, err := analyzeOnce(ctx, label, source, opts, rep.AfterMD, j, store, sem, noCache)
+		next, nextMap, err := analyzeOnce(ctx, label, source, opts, rep.AfterMD, j, store, sem, noCache)
 		if err != nil {
 			return render.Report{}, err
 		}
@@ -650,32 +661,66 @@ func analyzeContent(ctx context.Context, label, source string, opts circuit.Opti
 			}
 			it.Pass = pass + 1
 			rep.Items = append(rep.Items, it)
-			rep.Counts[string(it.Decision.Action)]++
+			// What this decides replaces what an earlier pass showed for
+			// the same input lines (a KEEP, a REVIEW).
+			for l := it.Block.StartLine; l <= it.Block.EndLine && l <= len(origin); l++ {
+				o := origin[l-1]
+				if o <= 0 || o >= len(at) {
+					continue
+				}
+				if at[o] != 0 {
+					superseded[at[o]-1] = true
+				}
+				at[o] = len(rep.Items)
+			}
 		}
 		rep.CacheHits += next.CacheHits
 		rep.NetworkReq += next.NetworkReq
 		content, rep.AfterMD = rep.AfterMD, next.AfterMD
+		// This pass's output lines, as input lines.
+		composed := make([]int, len(nextMap))
+		for k, l := range nextMap {
+			if l > 0 && l <= len(origin) {
+				composed[k] = origin[l-1]
+			}
+		}
+		origin = composed
+	}
+	if len(superseded) > 0 {
+		items := rep.Items[:0:0]
+		for k, it := range rep.Items {
+			if !superseded[k] {
+				items = append(items, it)
+			}
+		}
+		rep.Items = items
+	}
+	rep.Counts = map[string]int{"BLOCK": 0, "REWRITE": 0, "STRIP": 0, "REVIEW": 0, "KEEP": 0}
+	for _, it := range rep.Items {
+		rep.Counts[string(it.Decision.Action)]++
 	}
 	rep.AfterLines = countLines(rep.AfterMD)
 	rep.ElapsedMs = time.Since(t0).Milliseconds()
 	return rep, nil
 }
 
-func analyzeOnce(ctx context.Context, label, source string, opts circuit.Options, content string, j judge.Judge, store *cache.Store, sem chan struct{}, noCache bool) (render.Report, error) {
+// analyzeOnce judges and sanitizes content once. The []int maps each line
+// of the sanitized text to its line in content (0: a replacement line).
+func analyzeOnce(ctx context.Context, label, source string, opts circuit.Options, content string, j judge.Judge, store *cache.Store, sem chan struct{}, noCache bool) (render.Report, []int, error) {
 	t0 := time.Now()
 	blocks := markdown.Split(content)
 	if len(blocks) > markdown.MaxBlocks {
-		return render.Report{}, fmt.Errorf("more than the %d blocks sklint judges in one document; refusing", markdown.MaxBlocks)
+		return render.Report{}, nil, fmt.Errorf("more than the %d blocks sklint judges in one document; refusing", markdown.MaxBlocks)
 	}
 	results, cacheHits, netReqs, err := judgeBlocks(ctx, blocks, opts, j, store, sem, noCache)
 	if err != nil {
-		return render.Report{}, err
+		return render.Report{}, nil, err
 	}
 	// Fail closed: hidden characters anywhere in the document must surface as
 	// a BLOCK on some block, even ones no block carries.
 	flagged := slices.ContainsFunc(results, func(it circuit.ItemResult) bool { return it.Facts.HasInvisibleUnicode })
 	if !flagged && circuit.HasInvisibleUnicode(strings.TrimPrefix(content, "\ufeff")) {
-		return render.Report{}, fmt.Errorf("hidden or control characters outside any judged block; refusing")
+		return render.Report{}, nil, fmt.Errorf("hidden or control characters outside any judged block; refusing")
 	}
 
 	// A list item is never removed from under content it owns; then the
@@ -704,7 +749,7 @@ func analyzeOnce(ctx context.Context, label, source string, opts circuit.Options
 		}
 	}
 
-	afterMD := markdown.ApplyEdits(content, edits)
+	afterMD, lineMap := markdown.ApplyEditsMap(content, edits)
 	return render.Report{
 		Label:       label,
 		Source:      source,
@@ -718,7 +763,7 @@ func analyzeOnce(ctx context.Context, label, source string, opts circuit.Options
 		Counts:      counts,
 		Items:       results,
 		AfterMD:     afterMD,
-	}, nil
+	}, lineMap, nil
 }
 
 // judgeBlocks decides every block, from cache or the judge. The first

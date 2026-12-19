@@ -482,6 +482,15 @@ func TestLaterPassEditsAlwaysReported(t *testing.T) {
 	if !later {
 		t.Fatal("pass-2 STRIP missing from the report")
 	}
+	// Each block appears once, with its final decision: the second copy's
+	// pass-1 KEEP is replaced by its pass-2 STRIP, and counts match items.
+	total := 0
+	for _, n := range rep.Counts {
+		total += n
+	}
+	if len(rep.Items) != 5 || total != len(rep.Items) || rep.Counts["KEEP"] != 3 {
+		t.Fatalf("duplicates: %d items, counts %v", len(rep.Items), rep.Counts)
+	}
 	// The HTML report marks it.
 	html := filepath.Join(t.TempDir(), "r.html")
 	if err := render.WriteHTML([]render.Report{rep}, html); err != nil {
