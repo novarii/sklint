@@ -3,7 +3,6 @@ package markdown_test
 import (
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/novarii/sklint/internal/markdown"
 )
@@ -75,7 +74,7 @@ func TestBlockquoteCommentScope(t *testing.T) {
 
 // Item 5: span matching inside blockquotes stays linear.
 func TestQuotedSpansNearLinear(t *testing.T) {
-	within(t, 2*time.Second, "quoted unclosed runs", func() {
+	within(t, linearBudget, "quoted unclosed runs", func() {
 		var b strings.Builder
 		for n := 1; b.Len() < 1_000_000; n++ {
 			b.WriteString("> " + strings.Repeat("`", n%50+1) + " <!--\n")

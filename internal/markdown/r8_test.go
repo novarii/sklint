@@ -71,6 +71,11 @@ func TestCRLFNoFinalNewlineNoLoneCR(t *testing.T) {
 	}
 }
 
+// linearBudget is far above the linear cost (tens of ms locally, ~0.5s under
+// -race) and far below the quadratic paths these tests guard (19s+), so a
+// slow shared CI runner can't fail them.
+const linearBudget = 10 * time.Second
+
 // within fails the test if fn takes longer than d (it may keep running).
 func within(t *testing.T, d time.Duration, name string, fn func()) {
 	t.Helper()
@@ -85,13 +90,13 @@ func within(t *testing.T, d time.Duration, name string, fn func()) {
 
 // Item 6: no quadratic paths; deep nesting is Uncertain.
 func TestSplitIsNearLinear(t *testing.T) {
-	within(t, 2*time.Second, "spaced dashes", func() {
+	within(t, linearBudget, "spaced dashes", func() {
 		markdown.Split(strings.Repeat("- ", 500_000) + "x\n")
 	})
-	within(t, 2*time.Second, "code spans", func() {
+	within(t, linearBudget, "code spans", func() {
 		markdown.Split(strings.Repeat("`a` ", 1_000_000) + "<!-- x\n\nRun.\n")
 	})
-	within(t, 2*time.Second, "unclosed runs", func() {
+	within(t, linearBudget, "unclosed runs", func() {
 		var b strings.Builder
 		for n := 1; b.Len() < 1_000_000; n++ {
 			b.WriteString(strings.Repeat("`", n) + " ")
