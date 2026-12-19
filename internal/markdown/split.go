@@ -553,14 +553,26 @@ func Split(content string) []Block {
 	var lists []int // content columns of the open list items, innermost last
 	prevBlank := true
 	inComment := false // inside a multi-line HTML comment
+	// commentDepth: the blockquote depth the open comment started at; it
+	// ends with that blockquote (CommonMark: a container's end closes the
+	// HTML in it).
+	commentDepth := 0
+	paraDepth := 0 // blockquote depth of the paragraph being read
 	// containerFence: a fence opened inside a list item or blockquote, and
 	// the container it was in has not ended. What follows in that container
 	// is Uncertain: fence tracking there is where the splitter can be wrong.
 	containerFence := false
 	// A heading inside a list item is the context of that item only: the
-	// document heading it replaced (outerHeading) comes back when the list
-	// ends, once the block buffered then is flushed (restoreHeading).
-	outerHeading, listHeading, restoreHeading := "", false, false
+	// heading it replaced comes back when the list depth drops below the
+	// depth it was set at, once the block buffered then is flushed
+	// (restoreHeading, to restoreTo). listHeadings stacks (list depth,
+	// heading before it), outermost first.
+	type scopedHeading struct {
+		depth int
+		prev  string
+	}
+	var listHeadings []scopedHeading
+	restoreHeading, restoreTo := false, ""
 	// tick: the length of a backtick run opening a code span that a later
 	// line of the same paragraph closes (0: none); a `<!--` inside it is
 	// text. spans answers whether such a later line exists.
@@ -573,7 +585,7 @@ func Split(content string) []Block {
 		isCode, unsure = false, false
 		defer func() {
 			if restoreHeading {
-				heading, listHeading, restoreHeading = outerHeading, false, false
+				heading, restoreHeading = restoreTo, false
 			}
 		}()
 		if len(buf) == 0 {
@@ -651,6 +663,9 @@ func Split(content string) []Block {
 			i++
 			prevBlank = true
 			tick = 0
+			if inComment && commentDepth > 0 {
+				inComment, commentDepth = false, 0 // a blank line ends the blockquote
+			}
 			continue
 		}
 
@@ -659,8 +674,15 @@ func Split(content string) []Block {
 		for len(lists) > 0 && ind < lists[len(lists)-1] {
 			lists = lists[:len(lists)-1]
 		}
-		if len(lists) == 0 && listHeading {
-			// The list ended: its own heading context goes with it.
+		if n := len(listHeadings); n > 0 && len(lists) < listHeadings[n-1].depth {
+			// The list item a heading was set in ended: its own heading
+			// context goes with it, back to what it was before (the
+			// outermost such heading ended).
+			for n > 0 && len(lists) < listHeadings[n-1].depth {
+				restoreTo = listHeadings[n-1].prev
+				n--
+			}
+			listHeadings = listHeadings[:n]
 			restoreHeading = true
 			if len(buf) == 0 {
 				flush(i)
@@ -677,10 +699,17 @@ func Split(content string) []Block {
 			containerFence = false // a top-level line: earlier containers ended
 		}
 
+		// A comment opened in a blockquote ends with it. The line that
+		// ended it is structure again, but Uncertain (it might have been a
+		// lazy continuation of the comment's paragraph).
+		quoteClosed := false
+		if inComment && commentDepth > 0 && depth < commentDepth {
+			inComment, commentDepth, quoteClosed = false, 0, true
+		}
 		// Inside an HTML comment nothing opens: its lines are the
 		// comment's text, and never edited (Uncertain).
 		wasInComment := inComment
-		lineUnsure := containerFence || wasInComment || strings.Contains(line, "<!--") || strings.Contains(line, "-->") || unicodeFence(line) || deep || len(lists) > maxNesting
+		lineUnsure := containerFence || wasInComment || quoteClosed || strings.Contains(line, "<!--") || strings.Contains(line, "-->") || unicodeFence(line) || deep || len(lists) > maxNesting
 
 		// A fence opens at 0-3 spaces past its container's content column.
 		if ch, flen, _, isFence := parseFenceIndent(cont, 3); isFence && !wasInComment {
@@ -725,10 +754,14 @@ func Split(content string) []Block {
 			continue
 		}
 
-		if len(buf) == 0 || paragraphBoundary(line) {
+		if len(buf) == 0 || quotedBoundary(line, paraDepth) {
 			tick = 0 // a new paragraph: no code span carries into it
+			paraDepth = depth
 		}
-		inComment, tick = commentOpenAfterIn(inComment, tick, line, func(n int) bool { return spans.later(lines, i, n) })
+		inComment, tick = commentOpenAfterIn(inComment, tick, line, func(n int) bool { return spans.later(lines, i, n, paraDepth) })
+		if inComment && !wasInComment {
+			commentDepth = depth
+		}
 
 		// A bare HTML comment delimiter is a block of its own, whatever
 		// precedes it, so removing a neighbouring paragraph never takes the
@@ -748,9 +781,10 @@ func Split(content string) []Block {
 			flush(i)
 			if base == 0 {
 				lists = lists[:0]
+				listHeadings = listHeadings[:0]
 			}
-			if base > 0 && !listHeading {
-				outerHeading, listHeading = heading, true
+			if n := len(listHeadings); base > 0 && (n == 0 || listHeadings[n-1].depth < len(lists)) {
+				listHeadings = append(listHeadings, scopedHeading{len(lists), heading})
 			}
 			restoreHeading = false
 			heading = truncateRunes(stripped, maxContextRunes)
@@ -765,15 +799,39 @@ func Split(content string) []Block {
 		// indentation ends (already popped above), and no others.
 		breakLine := thematicBreakRe.MatchString(el[base:])
 		if breakLine {
-			// A spaced break (`- - -`, `* * *`) looks like a list item but
-			// isn't one: it is a block of its own.
-			if listItemRe.MatchString(el[base:]) {
+			// Every break ends the block before it and is finished
+			// itself: the next line starts fresh, as after a heading
+			// (indented code may follow).
+			compactDash := strings.Trim(stripped, "-") == ""
+			switch {
+			case compactDash && len(buf) > 0 && (!inListItem || base > 0):
+				// `---` under paragraph text is its setext underline: the
+				// heading it makes ends there.
+				buf = append(buf, line)
+				unsure = unsure || lineUnsure
+				flush(i + 1)
+			case compactDash && i+1 < n && trimWS(lines[i+1]) != "" && indentOf(expandIndent(lines[i+1])) < base+4:
+				// A plain `---` opening text keeps that text with it, so
+				// removing what comes before never leaves a `---` line
+				// opening the document on its own (frontmatter-shaped).
 				flush(i)
-				add(i+1, i+1, heading, KindBlock, false, lineUnsure, strings.TrimRight(line, " \t"))
+				bufStart = i + 1
+				buf = append(buf, line)
+				unsure = unsure || lineUnsure
 				i++
 				continue
+			default:
+				// A spaced break (`- - -`, `* * *`) looks like a list
+				// item but isn't one; `***` and `___` interrupt a
+				// paragraph.
+				flush(i)
+				add(i+1, i+1, heading, KindBlock, false, lineUnsure, strings.TrimRight(line, " \t"))
 			}
-		} else if !wasInComment {
+			i++
+			prevBlank = true
+			continue
+		}
+		if !breakLine && !wasInComment {
 			lists = append(lists, opened...)
 		}
 		if m := listItemRe.FindString(el); m != "" {
@@ -992,16 +1050,17 @@ func commentOpenAfterIn(open bool, tick int, line string, later func(int) bool) 
 // linear.
 type spanIndex struct {
 	start, end int         // lines[start:end] indexed
+	depth      int         // the paragraph's blockquote depth
 	last       map[int]int // run length -> last line holding it
 }
 
-// later reports whether a line after i, in i's paragraph, has a run of
-// exactly n backticks.
-func (s *spanIndex) later(lines []string, i, n int) bool {
-	if s.last == nil || i < s.start || i >= s.end {
-		s.start, s.last = i, map[int]int{}
+// later reports whether a line after i, in i's paragraph (at blockquote
+// depth depth), has a run of exactly n backticks.
+func (s *spanIndex) later(lines []string, i, n, depth int) bool {
+	if s.last == nil || i < s.start || i >= s.end || depth != s.depth {
+		s.start, s.depth, s.last = i, depth, map[int]int{}
 		s.end = i + 1
-		for s.end < len(lines) && !paragraphBoundary(lines[s.end]) {
+		for s.end < len(lines) && !quotedBoundary(lines[s.end], depth) {
 			s.end++
 		}
 		for l := i + 1; l < s.end; l++ {
@@ -1022,6 +1081,23 @@ func (s *spanIndex) later(lines []string, i, n int) bool {
 	}
 	m, ok := s.last[n]
 	return ok && m > i
+}
+
+// quotedBoundary is paragraphBoundary for a paragraph inside depth
+// blockquotes: a line continues it only with that many `>` markers (none:
+// a lazy line, taken as a boundary) and content that continues a paragraph.
+func quotedBoundary(line string, depth int) bool {
+	if depth == 0 {
+		return paragraphBoundary(line)
+	}
+	v, d := unquote(strings.TrimLeft(expandIndent(line), " "), depth)
+	if d < depth {
+		return true
+	}
+	if _, more := unquote(v, 1); more > 0 {
+		return true // a deeper blockquote
+	}
+	return paragraphBoundary(v)
 }
 
 // paragraphBoundary reports a line that does not continue a paragraph's
