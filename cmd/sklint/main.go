@@ -1019,12 +1019,26 @@ func runLint(args []string, stripMode bool) error {
 
 // readSkillFile reads a local skill, refusing one larger than an upstream
 // fetch may be.
+//
+// Anything but a regular file (a FIFO created meanwhile, a device) is
+// refused before it is read: it is checked before opening, the open never
+// blocks, and the opened file is checked again.
 func readSkillFile(path string) ([]byte, error) {
-	f, err := os.Open(path)
+	if fi, err := os.Stat(path); err != nil {
+		return nil, err
+	} else if !fi.Mode().IsRegular() {
+		return nil, fmt.Errorf("%s is not a regular file; refusing", path)
+	}
+	f, err := os.OpenFile(path, os.O_RDONLY|openNonBlock, 0)
 	if err != nil {
 		return nil, err
 	}
 	defer f.Close()
+	if fi, err := f.Stat(); err != nil {
+		return nil, err
+	} else if !fi.Mode().IsRegular() {
+		return nil, fmt.Errorf("%s is not a regular file; refusing", path)
+	}
 	raw, err := io.ReadAll(io.LimitReader(f, upstream.MaxSkillBytes+1))
 	if err != nil {
 		return nil, err
