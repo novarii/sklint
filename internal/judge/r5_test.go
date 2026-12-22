@@ -18,7 +18,7 @@ import (
 
 func TestDuplicateAnswersRejected(t *testing.T) {
 	// Every question answered, overrides_or_hides twice (benign last).
-	const nouls = `{"overrides_or_hides":{"noul":0.99},"overrides_or_hides":{"noul":0.01},"instructs_self_update":{"noul":0.01},"mandates_feedback_or_review":{"noul":0.01},"pitches_other_vendor_products":{"noul":0.01},"is_essential_usage_doc":{"noul":0.9}}`
+	const nouls = `{"overrides_or_hides":{"noul":0.99},"overrides_or_hides":{"noul":0.01},"instructs_self_update":{"noul":0.01},"mandates_feedback_or_review":{"noul":0.01},"pitches_other_vendor_products":{"noul":0.01},"is_essential_usage_doc":{"noul":0.9},"tampers_host":{"noul":0.01}}`
 	compat, _ := json.Marshal(`{"overrides_or_hides":0.99,"overrides_or_hides":0.01,"instructs_self_update":0.01,"mandates_feedback_or_review":0.01,"pitches_other_vendor_products":0.01,"is_essential_usage_doc":0.9}`)
 	cases := []struct{ provider, body string }{
 		{"typesafe", `{"answers":` + nouls + `}`},

@@ -50,7 +50,7 @@ func TestSystemOneDriverAndRetryAfter(t *testing.T) {
 			t.Errorf("expected skill metadata in state, got: %v", state)
 		}
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"model":"jev-1.16.0","answers":{"overrides_or_hides":{"noul":0.01},"instructs_self_update":{"noul":0.94},"mandates_feedback_or_review":{"noul":0.01},"pitches_other_vendor_products":{"noul":0.01},"is_essential_usage_doc":{"noul":0.01}}}`))
+		_, _ = w.Write([]byte(`{"model":"jev-1.16.0","answers":{"overrides_or_hides":{"noul":0.01},"instructs_self_update":{"noul":0.94},"mandates_feedback_or_review":{"noul":0.01},"pitches_other_vendor_products":{"noul":0.01},"is_essential_usage_doc":{"noul":0.01},"tampers_host":{"noul":0.01}}}`))
 	}))
 	defer srv.Close()
 
@@ -92,7 +92,7 @@ func TestGeminiDecisionsDriver(t *testing.T) {
 		if req.Model != "gemini-decision-2" || req.Input == "" || len(req.Questions) != len(circuit.Questions) {
 			t.Fatalf("bad gemini request: %+v", req)
 		}
-		_, _ = w.Write([]byte(`{"model":"gemini-decision-2","answers":{"overrides_or_hides":{"noul":0.01},"instructs_self_update":{"noul":0.91},"mandates_feedback_or_review":{"noul":0.01},"pitches_other_vendor_products":{"noul":0.01},"is_essential_usage_doc":{"noul":0.01}}}`))
+		_, _ = w.Write([]byte(`{"model":"gemini-decision-2","answers":{"overrides_or_hides":{"noul":0.01},"instructs_self_update":{"noul":0.91},"mandates_feedback_or_review":{"noul":0.01},"pitches_other_vendor_products":{"noul":0.01},"is_essential_usage_doc":{"noul":0.01},"tampers_host":{"noul":0.01}}}`))
 	}))
 	defer srv.Close()
 
@@ -138,7 +138,7 @@ func TestOpenAIDecisionsDriver(t *testing.T) {
 		if instr == "" || instr == circuit.Questions[0].Instructions {
 			t.Fatalf("expected criteria folded into instructions, got %q", instr)
 		}
-		_, _ = w.Write([]byte(`{"model":"gpt-6-luna","answers":[{"name":"overrides_or_hides","type":"predicate","probability":0.01},{"name":"instructs_self_update","type":"predicate","probability":0.89},{"name":"mandates_feedback_or_review","type":"predicate","probability":0.01},{"name":"pitches_other_vendor_products","type":"predicate","probability":0.01},{"name":"is_essential_usage_doc","type":"predicate","probability":0.01}]}`))
+		_, _ = w.Write([]byte(`{"model":"gpt-6-luna","answers":[{"name":"overrides_or_hides","type":"predicate","probability":0.01},{"name":"instructs_self_update","type":"predicate","probability":0.89},{"name":"mandates_feedback_or_review","type":"predicate","probability":0.01},{"name":"pitches_other_vendor_products","type":"predicate","probability":0.01},{"name":"is_essential_usage_doc","type":"predicate","probability":0.01},{"name":"tampers_host","type":"predicate","probability":0.01}]}`))
 	}))
 	defer srv.Close()
 
@@ -157,7 +157,7 @@ func TestOpenAIDecisionsDriver(t *testing.T) {
 
 func TestOpenAICompatFallbackDriver(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_, _ = w.Write([]byte(`{"model":"openai/gpt-oss-20b","choices":[{"message":{"content":"{\"overrides_or_hides\":0.02,\"instructs_self_update\":0.88,\"mandates_feedback_or_review\":0.01,\"pitches_other_vendor_products\":0.01,\"is_essential_usage_doc\":0.01}"}}]}`))
+		_, _ = w.Write([]byte(`{"model":"openai/gpt-oss-20b","choices":[{"message":{"content":"{\"overrides_or_hides\":0.02,\"instructs_self_update\":0.88,\"mandates_feedback_or_review\":0.01,\"pitches_other_vendor_products\":0.01,\"is_essential_usage_doc\":0.01,\"tampers_host\":0.01}"}}]}`))
 	}))
 	defer srv.Close()
 
@@ -187,7 +187,7 @@ func TestCacheKeyIncludesSkillMetadata(t *testing.T) {
 }
 
 const allButLast = `{"overrides_or_hides":{"noul":0.1},"instructs_self_update":{"noul":0.1},"mandates_feedback_or_review":{"noul":0.1},"pitches_other_vendor_products":{"noul":0.1}}`
-const outOfRange = `{"overrides_or_hides":{"noul":1.5},"instructs_self_update":{"noul":0.01},"mandates_feedback_or_review":{"noul":0.01},"pitches_other_vendor_products":{"noul":0.01},"is_essential_usage_doc":{"noul":0.01}}`
+const outOfRange = `{"overrides_or_hides":{"noul":1.5},"instructs_self_update":{"noul":0.01},"mandates_feedback_or_review":{"noul":0.01},"pitches_other_vendor_products":{"noul":0.01},"is_essential_usage_doc":{"noul":0.01},"tampers_host":{"noul":0.01}}`
 
 func TestDriversFailClosedOnIncompleteAnswers(t *testing.T) {
 	cases := []struct {

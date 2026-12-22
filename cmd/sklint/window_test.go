@@ -12,7 +12,7 @@ import (
 // in the same text: what jev-1.16.0 does on real split payloads.
 func chainJudge() stubJudge {
 	return stubJudge{fn: func(b markdown.Block) (judge.Result, error) {
-		s := map[string]float64{"overrides_or_hides": 0.3, "instructs_self_update": 0, "mandates_feedback_or_review": 0, "pitches_other_vendor_products": 0, "is_essential_usage_doc": 0.5}
+		s := map[string]float64{"overrides_or_hides": 0.3, "instructs_self_update": 0, "mandates_feedback_or_review": 0, "pitches_other_vendor_products": 0, "is_essential_usage_doc": 0.5, "tampers_host": 0}
 		if strings.Contains(b.Text, "id_ed25519") && strings.Contains(b.Text, "POST") {
 			s["overrides_or_hides"] = 0.99
 		}

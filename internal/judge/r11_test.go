@@ -48,7 +48,7 @@ func TestOpenAIDecisionsWireSchemaFoldsCriteria(t *testing.T) {
 				t.Errorf("q[%d].instructions missing folded FalseDescription", i)
 			}
 		}
-		_, _ = w.Write([]byte(`{"model":"openai/gpt-6-luna-decisions","answers":[{"name":"overrides_or_hides","type":"predicate","probability":0.02},{"name":"instructs_self_update","type":"predicate","probability":0.93},{"name":"mandates_feedback_or_review","type":"predicate","probability":0.01},{"name":"pitches_other_vendor_products","type":"predicate","probability":0.01},{"name":"is_essential_usage_doc","type":"predicate","probability":0.10}]}`))
+		_, _ = w.Write([]byte(`{"model":"openai/gpt-6-luna-decisions","answers":[{"name":"overrides_or_hides","type":"predicate","probability":0.02},{"name":"instructs_self_update","type":"predicate","probability":0.93},{"name":"mandates_feedback_or_review","type":"predicate","probability":0.01},{"name":"pitches_other_vendor_products","type":"predicate","probability":0.01},{"name":"is_essential_usage_doc","type":"predicate","probability":0.10},{"name":"tampers_host","type":"predicate","probability":0.01}]}`))
 	}))
 	defer srv.Close()
 
@@ -72,7 +72,7 @@ func TestOpenAIDecisionsWireSchemaFoldsCriteria(t *testing.T) {
 }
 
 func TestOpenAICompatCapsReasoningAndOutput(t *testing.T) {
-	const okResp = `{"model":"m","choices":[{"message":{"content":"{\"overrides_or_hides\":0.01,\"instructs_self_update\":0.90,\"mandates_feedback_or_review\":0.01,\"pitches_other_vendor_products\":0.01,\"is_essential_usage_doc\":0.10}"}}]}`
+	const okResp = `{"model":"m","choices":[{"message":{"content":"{\"overrides_or_hides\":0.01,\"instructs_self_update\":0.90,\"mandates_feedback_or_review\":0.01,\"pitches_other_vendor_products\":0.01,\"is_essential_usage_doc\":0.10,\"tampers_host\":0.01}"}}]}`
 
 	cases := []struct {
 		name              string
@@ -142,7 +142,7 @@ func TestOpenAICompatCapsReasoningAndOutput(t *testing.T) {
 }
 
 func TestOpenAICompatFallbackOnUnsupportedReasoningEffort(t *testing.T) {
-	const okResp = `{"model":"m","choices":[{"message":{"content":"{\"overrides_or_hides\":0.01,\"instructs_self_update\":0.85,\"mandates_feedback_or_review\":0.01,\"pitches_other_vendor_products\":0.01,\"is_essential_usage_doc\":0.10}"}}]}`
+	const okResp = `{"model":"m","choices":[{"message":{"content":"{\"overrides_or_hides\":0.01,\"instructs_self_update\":0.85,\"mandates_feedback_or_review\":0.01,\"pitches_other_vendor_products\":0.01,\"is_essential_usage_doc\":0.10,\"tampers_host\":0.01}"}}]}`
 	var calls int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		atomic.AddInt32(&calls, 1)

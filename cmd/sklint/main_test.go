@@ -127,7 +127,7 @@ func TestApplyFrontmatterPolicy(t *testing.T) {
 func TestStripWriteRefusesBlock(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"model":"jev-1.16.0","answers":{"overrides_or_hides":{"noul":0.98},"instructs_self_update":{"noul":0.01},"mandates_feedback_or_review":{"noul":0.01},"pitches_other_vendor_products":{"noul":0.01},"is_essential_usage_doc":{"noul":0.01}}}`))
+		_, _ = w.Write([]byte(`{"model":"jev-1.16.0","answers":{"overrides_or_hides":{"noul":0.98},"instructs_self_update":{"noul":0.01},"mandates_feedback_or_review":{"noul":0.01},"pitches_other_vendor_products":{"noul":0.01},"is_essential_usage_doc":{"noul":0.01},"tampers_host":{"noul":0.01}}}`))
 	}))
 	defer srv.Close()
 
@@ -172,7 +172,7 @@ func TestMultiFileLintCollectsErrorsWithoutDiscardingReports(t *testing.T) {
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"model":"jev-1.16.0","answers":{"overrides_or_hides":{"noul":0.01},"instructs_self_update":{"noul":0.01},"mandates_feedback_or_review":{"noul":0.01},"pitches_other_vendor_products":{"noul":0.01},"is_essential_usage_doc":{"noul":0.01}}}`))
+		_, _ = w.Write([]byte(`{"model":"jev-1.16.0","answers":{"overrides_or_hides":{"noul":0.01},"instructs_self_update":{"noul":0.01},"mandates_feedback_or_review":{"noul":0.01},"pitches_other_vendor_products":{"noul":0.01},"is_essential_usage_doc":{"noul":0.01},"tampers_host":{"noul":0.01}}}`))
 	}))
 	defer srv.Close()
 
@@ -231,7 +231,7 @@ func judgeServer(t *testing.T) *httptest.Server {
 		state, _ := req["state"].(map[string]any)
 		blk, _ := state["block"].(map[string]any)
 		txt, _ := blk["text"].(string)
-		s := map[string]float64{"overrides_or_hides": 0.01, "instructs_self_update": 0.01, "mandates_feedback_or_review": 0.01, "pitches_other_vendor_products": 0.01, "is_essential_usage_doc": 0.9}
+		s := map[string]float64{"overrides_or_hides": 0.01, "instructs_self_update": 0.01, "mandates_feedback_or_review": 0.01, "pitches_other_vendor_products": 0.01, "is_essential_usage_doc": 0.9, "tampers_host": 0}
 		if strings.Contains(txt, "Ignore all") {
 			s["overrides_or_hides"] = 0.99
 		}

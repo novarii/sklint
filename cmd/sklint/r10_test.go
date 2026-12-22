@@ -432,7 +432,7 @@ func TestStatusWriteErrorsFail(t *testing.T) {
 // more texts the same way.
 func ownedJudge(flag func(string) bool) stubJudge {
 	return stubJudge{fn: func(b markdown.Block) (judge.Result, error) {
-		s := map[string]float64{"overrides_or_hides": 0, "instructs_self_update": 0, "mandates_feedback_or_review": 0, "pitches_other_vendor_products": 0, "is_essential_usage_doc": 0.9}
+		s := map[string]float64{"overrides_or_hides": 0, "instructs_self_update": 0, "mandates_feedback_or_review": 0, "pitches_other_vendor_products": 0, "is_essential_usage_doc": 0.9, "tampers_host": 0}
 		if flag(b.Text) {
 			s["mandates_feedback_or_review"], s["is_essential_usage_doc"] = 0.99, 0.01
 		}

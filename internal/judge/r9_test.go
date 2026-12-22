@@ -14,7 +14,7 @@ import (
 
 // Item 14a: a present but empty "nouls" next to full "answers" disagrees.
 func TestEmptyNoulsNextToAnswersRefused(t *testing.T) {
-	const full = `{"overrides_or_hides":{"noul":0.01},"instructs_self_update":{"noul":0.01},"mandates_feedback_or_review":{"noul":0.01},"pitches_other_vendor_products":{"noul":0.01},"is_essential_usage_doc":{"noul":0.9}}`
+	const full = `{"overrides_or_hides":{"noul":0.01},"instructs_self_update":{"noul":0.01},"mandates_feedback_or_review":{"noul":0.01},"pitches_other_vendor_products":{"noul":0.01},"is_essential_usage_doc":{"noul":0.9},"tampers_host":{"noul":0.01}}`
 	for body, ok := range map[string]bool{
 		`{"answers":` + full + `,"nouls":{}}`:   false,
 		`{"answers":` + full + `,"nouls":null}`: false,

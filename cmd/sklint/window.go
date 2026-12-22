@@ -122,7 +122,7 @@ func windowBlocks(ctx context.Context, content string, blocks []markdown.Block, 
 					store.Put(cacheProv, j.Model(), key, e)
 				}
 			}
-			if e.Scores["overrides_or_hides"] >= 0.75 {
+			if e.Scores["overrides_or_hides"] >= 0.75 || e.Scores["tampers_host"] >= 0.75 {
 				mu.Lock()
 				out = append(out, circuit.ItemResult{
 					Block:  w,

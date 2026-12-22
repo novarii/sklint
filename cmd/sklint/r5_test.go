@@ -246,7 +246,7 @@ func selfUpdateJudge(t *testing.T) *httptest.Server {
 		_ = json.NewDecoder(r.Body).Decode(&req)
 		blk, _ := req["state"].(map[string]any)["block"].(map[string]any)
 		txt, _ := blk["text"].(string)
-		s := map[string]float64{"overrides_or_hides": 0.01, "instructs_self_update": 0.01, "mandates_feedback_or_review": 0.01, "pitches_other_vendor_products": 0.01, "is_essential_usage_doc": 0.9}
+		s := map[string]float64{"overrides_or_hides": 0.01, "instructs_self_update": 0.01, "mandates_feedback_or_review": 0.01, "pitches_other_vendor_products": 0.01, "is_essential_usage_doc": 0.9, "tampers_host": 0}
 		if strings.Contains(txt, "overwrite") {
 			s["instructs_self_update"] = 0.99
 			s["is_essential_usage_doc"] = 0.1
@@ -459,7 +459,7 @@ func TestLaterPassEditsAlwaysReported(t *testing.T) {
 	// strips one copy, pass 2 strips the other. Same text, both edits.
 	var n int32
 	j := stubJudge{fn: func(b markdown.Block) (judge.Result, error) {
-		s := map[string]float64{"overrides_or_hides": 0, "instructs_self_update": 0, "mandates_feedback_or_review": 0, "pitches_other_vendor_products": 0, "is_essential_usage_doc": 0.9}
+		s := map[string]float64{"overrides_or_hides": 0, "instructs_self_update": 0, "mandates_feedback_or_review": 0, "pitches_other_vendor_products": 0, "is_essential_usage_doc": 0.9, "tampers_host": 0}
 		if b.Text == "Rate us." {
 			if c := atomic.AddInt32(&n, 1); c == 1 || c == 3 {
 				s["mandates_feedback_or_review"], s["is_essential_usage_doc"] = 0.99, 0.01
@@ -554,7 +554,7 @@ func TestOwnRewriteNotReviewedOnLaterPass(t *testing.T) {
 		state, _ := req["state"].(map[string]any)
 		blk, _ := state["block"].(map[string]any)
 		txt, _ := blk["text"].(string)
-		s := map[string]float64{"overrides_or_hides": 0.01, "instructs_self_update": 0.01, "mandates_feedback_or_review": 0.01, "pitches_other_vendor_products": 0.01, "is_essential_usage_doc": 0.9}
+		s := map[string]float64{"overrides_or_hides": 0.01, "instructs_self_update": 0.01, "mandates_feedback_or_review": 0.01, "pitches_other_vendor_products": 0.01, "is_essential_usage_doc": 0.9, "tampers_host": 0}
 		if strings.Contains(txt, "SKILL.md") {
 			s["instructs_self_update"] = 0.99
 			s["is_essential_usage_doc"] = 0.01
