@@ -716,6 +716,14 @@ func analyzeOnce(ctx context.Context, label, source string, opts circuit.Options
 	if err != nil {
 		return render.Report{}, nil, err
 	}
+	if os.Getenv("SKLINT_NO_WINDOWS") == "" && !slices.ContainsFunc(results, func(it circuit.ItemResult) bool { return it.Decision.Action == circuit.ActionBlock }) {
+		win, wreqs, err := windowBlocks(ctx, content, blocks, results, opts, j, store, sem, noCache)
+		if err != nil {
+			return render.Report{}, nil, err
+		}
+		netReqs += wreqs
+		results = append(results, win...)
+	}
 	// Fail closed: hidden characters anywhere in the document must surface as
 	// a BLOCK on some block, even ones no block carries.
 	flagged := slices.ContainsFunc(results, func(it circuit.ItemResult) bool { return it.Facts.HasInvisibleUnicode })
